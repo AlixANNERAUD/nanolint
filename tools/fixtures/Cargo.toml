@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "nanolint-fixtures"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# The Xtensa compiler and the oldest supported compiler must build this crate.
+# It has no dependency for that reason.
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+debug = 2
+lto = "fat"
+panic = "abort"
