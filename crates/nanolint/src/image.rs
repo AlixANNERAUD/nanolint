@@ -308,6 +308,11 @@ impl<'data> Image<'data> {
             if kind == elf::STT_FUNC || kind == elf::STT_GNU_IFUNC {
                 let address = if thumb { value & !1 } else { value };
                 let foreign = thumb && value & 1 == 0;
+                // Without the Thumb bit, the address can be before a section
+                // that starts at an odd address.
+                if !section.contains(address) {
+                    continue;
+                }
                 boundaries.insert(address);
                 functions
                     .entry(address)

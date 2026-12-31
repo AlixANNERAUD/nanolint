@@ -118,3 +118,27 @@ fn a_short_file_is_not_a_success() {
         }
     });
 }
+
+/// A linker does not make such a file. The first function of each Thumb section
+/// then starts one byte before the section, because its symbol has the Thumb bit.
+#[test]
+fn a_section_at_an_odd_address_does_not_stop_the_tool() {
+    let word = |file: &[u8], at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+    each(|architecture| {
+        let mut image = architecture.read("stack");
+        let headers = word(&image, 32) as usize;
+        let count = usize::from(u16::from_le_bytes([image[48], image[49]]));
+        for header in (0..count).map(|index| headers + 40 * index) {
+            let address = word(&image, header + 12);
+            if address != 0 {
+                image[header + 12..header + 16].copy_from_slice(&(address + 1).to_le_bytes());
+            }
+        }
+        let rules = Configuration::parse(
+            "[stack]\nlimit = 0\n[[forbidden]]\nname = \"a\"\n\
+             from.ranges = [\"0..0x100000000\"]\nto.ranges = [\"0..0x100000000\"]",
+        );
+        // An error is correct, but not a panic.
+        let _ = check(&image, &rules.unwrap());
+    });
+}
