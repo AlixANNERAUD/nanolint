@@ -85,6 +85,8 @@ pub struct Asynchronous {
     pub limit: u32,
     /// Number of different bodies in the image.
     pub bodies: usize,
+    /// Closures without debug information. Each one can be an `async` body.
+    pub unknown: Vec<String>,
     /// The bodies that the image holds more than once. The most expensive is first.
     pub copied: Vec<Copied>,
 }
@@ -408,6 +410,14 @@ impl Asynchronous {
             self.bodies,
             self.copied.len()
         )?;
+        if let Some(example) = self.unknown.first() {
+            writeln!(
+                out,
+                "         closures without debug information, which can be async bodies: {}, \
+                 for example {example}",
+                self.unknown.len()
+            )?;
+        }
         let mut hidden = 0;
         for (index, body) in self.copied.iter().enumerate() {
             if !all && index >= SHORT && !body.broken && body.reason.is_none() {

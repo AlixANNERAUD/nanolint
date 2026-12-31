@@ -15,7 +15,7 @@ use gimli::{
 use object::{Object, ObjectSection};
 
 use crate::Error;
-use crate::image::{Image, demangle};
+use crate::image::{Function, Image, demangle};
 
 type Slice<'data> = EndianSlice<'data, LittleEndian>;
 
@@ -48,6 +48,15 @@ const FILES: u64 = 4;
 /// Attributes without a byte in the entry. Only a file that is made to waste
 /// time has more of them.
 const EMPTY: u64 = 16;
+
+/// The result of the search.
+#[derive(Debug)]
+pub struct Found {
+    pub bodies: Vec<Body>,
+    /// Closures without debug information. The symbol table gives an `async`
+    /// body the name of a closure, thus each one can be a body.
+    pub unknown: Vec<String>,
+}
 
 /// A source body that the image holds at least one time.
 #[derive(Debug)]
@@ -106,8 +115,12 @@ fn is_rust(symbol: &str) -> bool {
     symbol.starts_with("_R") || symbol.starts_with("_ZN") && old() == Some(true)
 }
 
+fn is_closure(function: &Function<'_>) -> bool {
+    function.name.contains("{closure")
+}
+
 /// Finds all the bodies. Returns `None` if the image has no debug information.
-pub fn find(image: &Image<'_>) -> Result<Option<Vec<Body>>, Error> {
+pub fn find(image: &Image<'_>) -> Result<Option<Found>, Error> {
     let load = |id: gimli::SectionId| -> Result<Slice<'_>, Error> {
         let section = image.file.section_by_name(id.name());
         let data = match section {
@@ -190,7 +203,7 @@ struct Table {
 
 type Entry<'unit, 'image> = DebuggingInformationEntry<'unit, 'unit, Slice<'image>>;
 
-impl<'image> Search<'image, '_> {
+impl<'image, 'data> Search<'image, 'data> {
     fn each_unit(
         &mut self,
         action: fn(&mut Self, &Unit<Slice<'image>>) -> Result<(), Error>,
@@ -276,6 +289,18 @@ impl<'image> Search<'image, '_> {
         Ok(())
     }
 
+    /// The functions that the Rust compiler made.
+    fn functions(&self) -> impl Iterator<Item = &'image Function<'data>> {
+        let functions = self.image.functions.iter();
+        functions.filter(|function| function.typed && is_rust(function.symbol))
+    }
+
+    /// The Rust functions without debug information.
+    fn missing(&self) -> impl Iterator<Item = &'image Function<'data>> {
+        self.functions()
+            .filter(|function| !self.described.contains(&function.address))
+    }
+
     /// An image without `async` code and an image without the necessary debug
     /// information look the same. This function finds the difference.
     ///
@@ -283,15 +308,10 @@ impl<'image> Search<'image, '_> {
     /// functions of its own. Thus one missing function is not an error, except
     /// if its name has a closure, as the name of each `async` body has.
     fn explain_nothing(&self) -> Result<(), Error> {
-        let functions = || {
-            let functions = self.image.functions.iter();
-            functions.filter(|function| function.typed && is_rust(function.symbol))
-        };
-        let missing = || functions().filter(|function| !self.described.contains(&function.address));
-        let closure = missing().find(|function| function.name.contains("{closure"));
-        let count = missing().count();
-        let most = count > functions().count() / 2;
-        let Some(example) = closure.or(missing().next().filter(|_| most)) else {
+        let closure = self.missing().find(|function| is_closure(function));
+        let count = self.missing().count();
+        let most = count > self.functions().count() / 2;
+        let Some(example) = closure.or(self.missing().next().filter(|_| most)) else {
             return Ok(());
         };
         Err(Error::new(format!(
@@ -302,7 +322,9 @@ impl<'image> Search<'image, '_> {
     }
 
     /// Puts the copies in their bodies.
-    fn finish(mut self) -> Vec<Body> {
+    fn finish(mut self) -> Found {
+        let unknown = self.missing().filter(|function| is_closure(function));
+        let unknown = unknown.map(|function| function.name.clone()).collect();
         for ((body, ..), copy) in self.copies {
             let shared = copy
                 .shared
@@ -312,7 +334,10 @@ impl<'image> Search<'image, '_> {
             }
         }
         self.bodies.retain(|body| !body.copies.is_empty());
-        self.bodies
+        Found {
+            bodies: self.bodies,
+            unknown,
+        }
     }
 
     /// The bytes of a text. A text that the file does not have is empty.
@@ -905,11 +930,18 @@ mod tests {
         }
     }
 
-    /// Finds the bodies in an image. Each function has a symbol, an address and a size.
     fn search(
         functions: &[(&str, u32, u32)],
         information: Information,
     ) -> Result<Option<Vec<Body>>, Error> {
+        Ok(search_all(functions, information)?.map(|found| found.bodies))
+    }
+
+    /// Finds the bodies in an image. Each function has a symbol, an address and a size.
+    fn search_all(
+        functions: &[(&str, u32, u32)],
+        information: Information,
+    ) -> Result<Option<Found>, Error> {
         let abbreviations = [
             &[1, 0x11, 1, 0x10, 0x17, 0, 0][..],
             &[2, 0x2e, 0, 0x03, 0x08, 0x3a, 0x0b, 0x3b, 0x0b, 0, 0],
@@ -1146,6 +1178,16 @@ mod tests {
             let bodies = search(&[(symbol, CODE, 40), known], information);
             assert_eq!(bodies.is_ok(), correct, "{symbol}");
         }
+
+        // With at least one body, the closure is in the result.
+        let mut information = Information::new();
+        let body = information.body("{async_fn#0}", 1);
+        information.function(body, CODE + 40, 40);
+        information.end();
+        let closure = ("_RNCNvCs1cgx60FFpT8_3app4main0B3_", CODE, 40);
+        let found = search_all(&[closure, known], information).unwrap().unwrap();
+        assert_eq!(found.bodies.len(), 1);
+        assert_eq!(found.unknown, ["app::main::{closure#0}"]);
 
         let mut information = Information::default();
         information.entry(6, &[&[1; 8]]);

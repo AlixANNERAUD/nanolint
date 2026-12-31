@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::Error;
-use crate::asynchronous::{self, Body};
+use crate::asynchronous::{self, Found};
 use crate::config::{Area, Configuration, Forbidden, ForbiddenException, StackException};
 use crate::image::{Function, Image};
 use crate::report::{
@@ -33,14 +33,14 @@ pub fn check(image: &[u8], configuration: &Configuration) -> Result<Report, Erro
         report.stack = Some(stack(&image, &mut walker, rules, &mut report.unused)?);
     }
     if let Some(rules) = &configuration.r#async {
-        let bodies = asynchronous::find(&image)?.ok_or_else(|| {
+        let found = asynchronous::find(&image)?.ok_or_else(|| {
             Error::new(
                 "the image has no debug information, and the check of async bodies needs it. \
                  Set `debug = true` in the Cargo profile"
                     .into(),
             )
         })?;
-        report.asynchronous = Some(copies(bodies, rules, &mut report.unused));
+        report.asynchronous = Some(copies(found, rules, &mut report.unused));
     }
     for rule in &configuration.forbidden {
         let result = forbidden(&image, &mut walker, rule, &mut report.unused)?;
@@ -153,14 +153,14 @@ fn stack<'image, 'data>(
 }
 
 fn copies(
-    bodies: Vec<Body>,
+    found: Found,
     rules: &crate::config::Asynchronous,
     unused: &mut Vec<Exception>,
 ) -> Asynchronous {
     let mut exceptions = Exceptions::new(&rules.exceptions);
-    let count = bodies.len();
+    let count = found.bodies.len();
     let mut copied = Vec::new();
-    for mut body in bodies {
+    for mut body in found.bodies {
         if body.copies.len() < 2 {
             continue;
         }
@@ -214,6 +214,7 @@ fn copies(
     Asynchronous {
         limit: rules.limit,
         bodies: count,
+        unknown: found.unknown,
         copied,
     }
 }
