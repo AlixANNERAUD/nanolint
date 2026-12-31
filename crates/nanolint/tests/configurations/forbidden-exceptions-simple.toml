@@ -1,0 +1,23 @@
+[[forbidden]]
+name = "flash"
+from.sections = [".ramtext"]
+to.ranges = ["0x08000000..0x08010000"]
+
+[[forbidden.exception]]
+function = "calls"
+target = "in_flash"
+reason = "Runs before the cache is off"
+
+[[forbidden.exception]]
+function = "reads"
+target = "0x*"
+reason = "Runs before the cache is off"
+
+[[forbidden.exception]]
+function = "looks_up"
+reason = "Runs before the cache is off"
+
+[[forbidden.exception]]
+function = "looks_up"
+target = "in_flash"
+reason = "This function made a call before"

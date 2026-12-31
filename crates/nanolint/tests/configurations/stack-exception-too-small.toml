@@ -1,0 +1,7 @@
+[stack]
+limit = 1024
+
+[[stack.exception]]
+function = "deep"
+limit = 1999
+reason = "The buffer is necessary"

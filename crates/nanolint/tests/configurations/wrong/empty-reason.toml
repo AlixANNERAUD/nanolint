@@ -1,0 +1,6 @@
+[stack]
+limit = 1024
+
+[[stack.exception]]
+function = "deep"
+reason = " "

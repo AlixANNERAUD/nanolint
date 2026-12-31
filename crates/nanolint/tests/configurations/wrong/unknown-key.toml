@@ -1,0 +1,3 @@
+[stack]
+limit = 1024
+limits = 2048

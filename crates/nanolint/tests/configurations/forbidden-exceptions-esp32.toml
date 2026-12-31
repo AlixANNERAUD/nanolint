@@ -1,0 +1,24 @@
+[[forbidden]]
+name = "flash"
+from.sections = [".iram0.text"]
+# The flash holds the constants in the first range and the code in the second one.
+to.ranges = ["0x3F400000..0x3F800000", "0x400D0000..0x40400000"]
+
+[[forbidden.exception]]
+function = "calls"
+target = "in_flash"
+reason = "Runs before the cache is off"
+
+[[forbidden.exception]]
+function = "reads"
+target = "0x*"
+reason = "Runs before the cache is off"
+
+[[forbidden.exception]]
+function = "looks_up"
+reason = "Runs before the cache is off"
+
+[[forbidden.exception]]
+function = "looks_up"
+target = "in_flash"
+reason = "This function made a call before"

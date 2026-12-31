@@ -1,0 +1,7 @@
+[[forbidden]]
+name = "flash"
+from.sections = [".text"]
+to.ranges = ["0..4"]
+
+[[forbidden.exception]]
+function = "calls"

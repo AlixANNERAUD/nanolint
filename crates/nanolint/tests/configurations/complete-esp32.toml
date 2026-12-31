@@ -1,0 +1,12 @@
+[stack]
+limit = 1024
+not-measured-limit = 0
+
+[async]
+limit = 0
+
+[[forbidden]]
+name = "flash"
+from.sections = [".iram0.text"]
+# The flash holds the constants in the first range and the code in the second one.
+to.ranges = ["0x3F400000..0x3F800000", "0x400D0000..0x40400000"]

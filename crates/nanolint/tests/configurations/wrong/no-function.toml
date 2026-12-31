@@ -1,0 +1,4 @@
+[[forbidden]]
+name = "flash"
+from.sections = [".rodata*"]
+to.ranges = ["0..4"]

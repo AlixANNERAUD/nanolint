@@ -1,0 +1,10 @@
+# The names and the reasons have the characters that end a GitHub annotation.
+[[forbidden]]
+name = "flash: 100%, no\r\ncache"
+from.sections = [".iram0.text"]
+# The flash holds the constants in the first range and the code in the second one.
+to.ranges = ["0x3F400000..0x3F800000", "0x400D0000..0x40400000"]
+
+[[forbidden.exception]]
+function = "absent"
+reason = "50%: one,\r\n::error::two"

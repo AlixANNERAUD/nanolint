@@ -1,0 +1,4 @@
+[[forbidden]]
+name = "flash"
+from.sections = [".text", ".absent*"]
+to.ranges = ["0..4"]

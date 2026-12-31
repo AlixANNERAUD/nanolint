@@ -1,0 +1,9 @@
+# The names and the reasons have the characters that end a GitHub annotation.
+[[forbidden]]
+name = "flash: 100%, no\r\ncache"
+from.sections = [".ramtext"]
+to.ranges = ["0x08000000..0x08010000"]
+
+[[forbidden.exception]]
+function = "absent"
+reason = "50%: one,\r\n::error::two"

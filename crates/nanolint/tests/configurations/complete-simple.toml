@@ -1,0 +1,11 @@
+[stack]
+limit = 1024
+not-measured-limit = 0
+
+[async]
+limit = 0
+
+[[forbidden]]
+name = "flash"
+from.sections = [".ramtext"]
+to.ranges = ["0x08000000..0x08010000"]

@@ -1,0 +1,16 @@
+[stack]
+limit = 1024
+not-measured-limit = 0
+
+[[stack.exception]]
+function = "deep"
+limit = 2100
+reason = "The buffer is necessary"
+
+[[stack.exception]]
+function = "dyn*"
+reason = "The caller gives at most 64 bytes"
+
+[[stack.exception]]
+function = "shallow"
+reason = "This frame was large before"

@@ -1,0 +1,10 @@
+[async]
+limit = 0
+
+[[async.exception]]
+function = "*::transfer::{async_fn#0}"
+reason = "The two buses are different"
+
+[[async.exception]]
+function = "*::single::{async_fn#0}"
+reason = "This body had two copies before"
