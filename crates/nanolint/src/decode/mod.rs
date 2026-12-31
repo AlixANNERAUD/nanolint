@@ -213,3 +213,37 @@ fn alignment(value: u32) -> Option<u32> {
     let alignment = value.wrapping_neg();
     alignment.is_power_of_two().then_some(alignment)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Decodes each instruction and compares it. The text is the assembly
+    /// that gives the bytes.
+    pub fn compare(architecture: Architecture, address: u32, cases: &[(&str, &[u8], Instruction)]) {
+        let mut failures = Vec::new();
+        for (text, bytes, expected) in cases {
+            let decoded = architecture.decode(bytes, address);
+            if decoded != Some(*expected) {
+                failures.push(format!("{text}: {decoded:?} instead of {expected:?}"));
+            }
+            // An instruction that the end of the code cuts is not decoded.
+            let cut = architecture.decode(&bytes[..bytes.len() - 1], address);
+            if cut.is_some() {
+                failures.push(format!("{text}: {cut:?} without the last byte"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn an_empty_input_has_no_instruction() {
+        for architecture in [
+            Architecture::Thumb,
+            Architecture::RiscV { zcmp: true },
+            Architecture::Xtensa,
+        ] {
+            assert_eq!(architecture.decode(&[], 0), None);
+        }
+    }
+}
