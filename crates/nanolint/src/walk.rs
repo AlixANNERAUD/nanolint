@@ -290,8 +290,9 @@ impl<'image, 'data> Walker<'image, 'data> {
         }
         // The register that receives the address, if it is in a register.
         let mut registers = [None; REGISTERS];
+        let mut literal = None;
         let mut position = address;
-        for _ in 0..4 {
+        for _ in 0..5 {
             let bytes = self.image.bytes(position)?;
             let instruction = self.image.architecture.decode(bytes, position)?;
             match instruction.effect {
@@ -304,7 +305,10 @@ impl<'image, 'data> Walker<'image, 'data> {
                 }
                 Effect::Literal {
                     register, address, ..
-                } => registers[usize::from(register)] = self.image.word(address),
+                } => {
+                    literal = self.image.word(address);
+                    registers[usize::from(register)] = literal;
+                }
                 Effect::AddRegister {
                     register,
                     left,
@@ -321,8 +325,9 @@ impl<'image, 'data> Walker<'image, 'data> {
                     source,
                     value,
                 } => {
+                    // The stack pointer is not known, and Armv6-M veneers change it.
                     registers[usize::from(register)] =
-                        Some(registers[usize::from(source)]?.wrapping_add_signed(value));
+                        registers[usize::from(source)].map(|base| base.wrapping_add_signed(value));
                 }
                 _ => {}
             }
@@ -334,6 +339,11 @@ impl<'image, 'data> Walker<'image, 'data> {
                 } => {
                     let target = registers[usize::from(register)]?.wrapping_add_signed(offset);
                     return Some((function, code_address(self.image.architecture, target)));
+                }
+                // Armv6-M has no jump with a long distance that keeps all the
+                // registers. LLD writes the address to the stack and "returns" to it.
+                Flow::Return => {
+                    return Some((function, code_address(self.image.architecture, literal?)));
                 }
                 _ => return None,
             }
