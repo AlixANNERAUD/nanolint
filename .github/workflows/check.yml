@@ -32,7 +32,11 @@ jobs:
           done
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          for directory in fuzz tools/measure/decoders; do
+            cargo clippy --manifest-path "$directory/Cargo.toml" --locked -- -D warnings
+          done
 
       - name: Documentation
         run: cargo doc --workspace --no-deps
