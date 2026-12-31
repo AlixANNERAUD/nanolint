@@ -1,6 +1,6 @@
 //! The parts of an ELF file that the checks need.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fmt::Write;
 
 use object::elf;
@@ -62,6 +62,8 @@ pub struct Image<'data> {
     pub architecture: Architecture,
     /// In order of address.
     pub sections: Vec<Section<'data>>,
+    /// Start of each address range, and the section that it belongs to.
+    places: Vec<(u32, Option<usize>)>,
     /// In order of address, without two functions at one address.
     pub functions: Vec<Function<'data>>,
     /// Data symbols by address, to name the target of a reference.
@@ -75,6 +77,45 @@ pub struct Image<'data> {
     /// Function name and frame size from the section `.stack_sizes`.
     pub stack_sizes: BTreeMap<u32, u32>,
     pub file: ElfFile32<'data, LittleEndian>,
+}
+
+/// Divides the address space between the sections, which are in order of address.
+///
+/// Sections can overlap: linker scripts use sections without contents to
+/// reserve memory. A section with contents is then the right one, and after
+/// that the one that starts last.
+fn places_of(sections: &[Section<'_>]) -> Vec<(u32, Option<usize>)> {
+    // The address after a section can be the end of the address space.
+    let end = |section: &Section<'_>| u64::from(section.address) + u64::from(section.size);
+    let mut edges: Vec<u64> = sections
+        .iter()
+        .flat_map(|section| [u64::from(section.address), end(section)])
+        .collect();
+    edges.sort_unstable();
+    edges.dedup();
+
+    let mut places = Vec::new();
+    let mut active = BinaryHeap::new();
+    let mut next = 0;
+    for edge in edges {
+        while let Some(section) = sections.get(next) {
+            if u64::from(section.address) > edge {
+                break;
+            }
+            active.push((!section.data.is_empty(), next));
+            next += 1;
+        }
+        while let Some((_, position)) = active.peek() {
+            if end(&sections[*position]) > edge {
+                break;
+            }
+            active.pop();
+        }
+        if let Ok(start) = u32::try_from(edge) {
+            places.push((start, active.peek().map(|(_, position)| *position)));
+        }
+    }
+    places
 }
 
 /// Makes a readable name from a symbol.
@@ -185,6 +226,7 @@ impl<'data> Image<'data> {
             length: bytes.len(),
             architecture,
             sections,
+            places: Vec::new(),
             functions: Vec::new(),
             objects: BTreeMap::new(),
             marked: false,
@@ -210,6 +252,7 @@ impl<'data> Image<'data> {
             function.section = places[function.section];
         }
         self.sections.sort_by_key(|section| section.address);
+        self.places = places_of(&self.sections);
     }
 
     fn read_symbols(&mut self, positions: &BTreeMap<usize, usize>) -> Result<(), Error> {
@@ -373,13 +416,9 @@ impl<'data> Image<'data> {
 
     /// The section at an address.
     pub fn section(&self, address: u32) -> Option<&Section<'data>> {
-        let end = self
-            .sections
-            .partition_point(|section| section.address <= address);
-        self.sections[..end]
-            .iter()
-            .rev()
-            .find(|section| section.contains(address))
+        let end = self.places.partition_point(|(start, _)| *start <= address);
+        let (_, position) = self.places[..end].last()?;
+        self.sections.get((*position)?)
     }
 
     /// The function at an address, if the address is in its code.
@@ -449,4 +488,44 @@ fn leb128(mut data: &[u8]) -> Option<(u32, &[u8])> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn section(address: u32, size: u32, data: &[u8]) -> Section<'_> {
+        Section {
+            name: String::new(),
+            address,
+            size,
+            executable: false,
+            data,
+        }
+    }
+
+    #[test]
+    fn sections_can_overlap() {
+        let sections = [
+            section(0x10, 0x40, &[]),
+            section(0x20, 0x10, &[1; 16]),
+            section(0x28, 0x10, &[]),
+            section(0x60, 0x10, &[1; 16]),
+            section(0xffff_fff0, 0x10, &[]),
+        ];
+        assert_eq!(
+            places_of(&sections),
+            [
+                (0x10, Some(0)),
+                (0x20, Some(1)),
+                (0x28, Some(1)),
+                (0x30, Some(2)),
+                (0x38, Some(0)),
+                (0x50, None),
+                (0x60, Some(3)),
+                (0x70, None),
+                (0xffff_fff0, Some(4)),
+            ]
+        );
+    }
 }
