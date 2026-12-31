@@ -13,7 +13,7 @@ The script builds each program for each architecture and copies the linked ELF f
 | Option | Effect |
 | --- | --- |
 | `ARCHITECTURE...` | Builds only these architectures: `thumbv6m`, `thumbv7em`, `riscv32imac`, `xtensa-esp32` |
-| `--output DIRECTORY` | Writes to an other directory |
+| `--output DIRECTORY` | Writes to another directory |
 | `--toolchain NAME` | Uses this Rust toolchain for Arm and RISC-V |
 
 `xtensa-esp32` needs the Rust toolchain `esp` with its GCC, which [espup](https://github.com/esp-rs/espup) installs. The script finds the GCC in the toolchain. The other architectures need only their Rust target.
@@ -50,7 +50,7 @@ Only `asynchronous` and `correct` have debug information. The other images are a
 | `label_only` | The symbol has no type |
 | `table_jump` | A jump table selects the path with the larger frame |
 | `table_branch` | The same with `tbb` (Armv7-M only) |
-| `saves_through_t0` | An other function saves the registers, as with `-msave-restore` (RISC-V only) |
+| `saves_through_t0` | Another function saves the registers, as with `-msave-restore` (RISC-V only) |
 | `grows_in_loop` | The stack grows in a loop: no measure |
 | `switches_stack` | The stack pointer comes from memory: no measure |
 | `only_in_section` | As `switches_stack`, but the section `.stack_sizes` gives the frame |

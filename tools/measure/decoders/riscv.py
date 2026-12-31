@@ -180,5 +180,5 @@ def describe(address, mnemonic, operands):
         return Expected(flow=("break",))
     if mnemonic.startswith(none):
         return Expected()
-    # The first operand is the destination: a core register or an other one.
+    # The first operand is the destination: a core register or another one.
     return Expected(set() if first is None else {first})

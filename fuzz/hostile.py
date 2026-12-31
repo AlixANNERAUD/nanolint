@@ -7,7 +7,7 @@ lists. The time and the memory must stay near those of an ordinary file.
 
 Usage: python3 fuzz/hostile.py DIRECTORY [CASE...]
 
-NANOLINT in the environment selects an other program than `target/release`.
+NANOLINT in the environment selects another program than `target/release`.
 """
 
 import concurrent.futures
@@ -211,7 +211,7 @@ BODY_NAME = b"\0{async_fn#0}\0"
 
 
 def shared_abbreviations():
-    """Pairs of units use one table, each pair from an other entry."""
+    """Pairs of units use one table, each pair from another entry."""
     code = lambda index: leb((1 << 14) + index)
     count = SIZE // 7
     table = b"".join(code(index) + leb(0x11) + b"\0\0\0" for index in range(count))
@@ -220,6 +220,13 @@ def shared_abbreviations():
         unit(code(index), index * width) for _ in range(2) for index in range(20000)
     )
     return debug(information, table + b"\0")
+
+
+def shared_unit_name():
+    """All the units have one long name and one long directory."""
+    root = abbreviation(1, 0x11, 0, (NAME, STRP), (0x1B, STRP))
+    information = unit(b"\1" + bytes(8)) * 60000
+    return debug(information, root + b"\0", b"a" * 4 * SIZE + b"\0")
 
 
 def shared_files():
@@ -306,7 +313,7 @@ CASES = {
     ],
     "stack": [overlapping_functions, overlapping_data, branches, many_names, long_symbol],
     "async": [
-        shared_abbreviations, shared_files, empty_attributes, few_empty_attributes,
+        shared_abbreviations, shared_unit_name, shared_files, empty_attributes, few_empty_attributes,
         shared_symbol, shared_text, shared_path, deep_tree, shared_ranges, inlined_copies,
     ],
 }
