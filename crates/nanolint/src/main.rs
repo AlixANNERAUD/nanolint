@@ -1,6 +1,6 @@
 //! The program `nanolint`.
 
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -58,11 +58,11 @@ fn options() -> Result<Option<Options>, lexopt::Error> {
             }
             Short('a') | Long("all") => all = true,
             Short('h') | Long("help") => {
-                print(HELP);
+                print(HELP)?;
                 return Ok(None);
             }
             Short('V') | Long("version") => {
-                print(concat!("nanolint ", env!("CARGO_PKG_VERSION"), "\n"));
+                print(concat!("nanolint ", env!("CARGO_PKG_VERSION"), "\n"))?;
                 return Ok(None);
             }
             Value(value) if image.is_none() => image = Some(PathBuf::from(value)),
@@ -78,8 +78,17 @@ fn options() -> Result<Option<Options>, lexopt::Error> {
 }
 
 /// Writes to the standard output. A closed pipe, as with `head`, is not a fault.
-fn print(text: &str) {
-    let _ = std::io::stdout().write_all(text.as_bytes());
+fn print(text: &str) -> Result<(), String> {
+    let mut output = std::io::stdout();
+    match output
+        .write_all(text.as_bytes())
+        .and_then(|()| output.flush())
+    {
+        Err(error) if error.kind() != ErrorKind::BrokenPipe => {
+            Err(format!("cannot write the report: {error}"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Returns true if the image respects the rules.
@@ -106,7 +115,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         Format::Text => report.text(options.all),
         Format::Json => report.json(),
         Format::GitHub => report.github(),
-    });
+    })?;
     Ok(report.passed())
 }
 

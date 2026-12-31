@@ -1027,3 +1027,288 @@ impl Path<'_, '_> {
         self.walk
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::samples::{FUNCTION, LABEL, OBJECT, Section, Symbol, elf, loaded};
+    use crate::{Configuration, Report, check};
+
+    const CODE: u32 = 0x0800_0000;
+    const DATA: u32 = 0x0800_1000;
+
+    fn thumb(code: &[u16]) -> Vec<u8> {
+        code.iter().flat_map(|half| half.to_le_bytes()).collect()
+    }
+
+    /// Checks an Arm image with code at `CODE` and 32 bytes at `DATA`.
+    fn arm(code: &[u16], symbols: &[Symbol<'_>], rules: &str) -> Report {
+        let sections = [
+            loaded(".text", CODE, thumb(code), true),
+            loaded(".rodata", DATA, vec![0; 32], false),
+        ];
+        image(40, &sections, symbols, rules)
+    }
+
+    fn image(
+        machine: u16,
+        sections: &[Section<'_>],
+        symbols: &[Symbol<'_>],
+        rules: &str,
+    ) -> Report {
+        let rules = Configuration::parse(rules).unwrap();
+        check(&elf(machine, sections, symbols), &rules).unwrap()
+    }
+
+    /// A Thumb function at an offset.
+    fn function(name: &str, offset: u32, size: u32) -> Symbol<'_> {
+        (name, CODE + offset + 1, size, FUNCTION, 0)
+    }
+
+    /// The frame of a function, or why it has none.
+    fn frame(report: &Report, name: &str) -> Result<u32, String> {
+        let stack = report.stack.as_ref().unwrap();
+        let frame = stack.frames.iter().find(|frame| frame.function == name);
+        frame.map(|frame| frame.size).ok_or_else(|| {
+            let mut functions = stack.not_measured.iter();
+            let function = functions.find(|function| function.function == name);
+            function.unwrap().cause.clone()
+        })
+    }
+
+    const STACK: &str = "[stack]\nlimit = 1024";
+
+    /// `_start` calls the function after it, and then needs 2000 bytes.
+    const START: [u16; 8] = [
+        0xb510, // push {r4, lr}
+        0xf000, 0xf805, // bl 0x10
+        0xf5ad, 0x6dfa, // sub.w sp, sp, #2000
+        0xf50d, 0x6dfa, // add.w sp, sp, #2000
+        0xbd10, // pop {r4, pc}
+    ];
+
+    #[test]
+    fn a_function_can_continue_in_the_next_one() {
+        // `enter` ends with a call that returns, and continues in `body`.
+        let mut code = START.to_vec();
+        code.extend([0xb510, 0xf000, 0xf801, 0xbd10, 0x4770]);
+        let symbols = [
+            function("_start", 0, 16),
+            function("enter", 16, 6),
+            function("body", 22, 2),
+            function("helper", 24, 2),
+        ];
+        let report = arm(&code, &symbols, STACK);
+        assert_eq!(frame(&report, "_start"), Ok(2008));
+        assert_eq!(frame(&report, "enter"), Ok(8));
+    }
+
+    #[test]
+    fn a_label_does_not_end_a_function_without_a_size() {
+        // The label `retry` is in the middle of `outer`.
+        let mut code = START.to_vec();
+        code.extend([0xb510, 0xf000, 0xf805]); // push {r4, lr}; bl helper
+        code.extend([0xf5ad, 0x6d7a, 0xf50d, 0x6d7a, 0xbd10, 0x4770]);
+        let symbols = [
+            function("_start", 0, 16),
+            function("outer", 16, 0),
+            ("retry", CODE + 22, 0, LABEL, 0),
+            function("helper", 32, 2),
+        ];
+        let report = arm(&code, &symbols, STACK);
+        assert_eq!(frame(&report, "_start"), Ok(2008));
+        assert!(frame(&report, "outer").unwrap_err().contains("outside"));
+        assert_eq!(frame(&report, "retry"), Ok(4000));
+    }
+
+    #[test]
+    fn the_code_after_an_endless_function_is_not_on_the_path() {
+        let mut code = START.to_vec();
+        code.extend([0xf000, 0xf800, 0xe7fe]); // bl stop; stop: b stop
+        let symbols = [
+            function("_start", 0, 16),
+            function("fail", 16, 4),
+            function("stop", 20, 2),
+        ];
+        let report = arm(&code, &symbols, STACK);
+        assert_eq!(frame(&report, "_start"), Ok(8));
+    }
+
+    #[test]
+    fn the_blocks_of_a_switch_use_the_stack() {
+        // The GCC library for Armv6-M jumps with the table after the call.
+        let code = [
+            0xb510, 0xf000, 0xf805, // push {r4, lr}; bl __gnu_thumb1_case_uqi
+            0x0401, // table
+            0xb0e4, 0xb064, 0xbd10, // sub sp, #400; add sp, #400; pop {r4, pc}
+            0xbd10, 0x4770,
+        ];
+        let symbols = [
+            function("_start", 0, 16),
+            ("$t", CODE, 0, LABEL, 0),
+            ("$d", CODE + 6, 0, LABEL, 0),
+            ("$t", CODE + 8, 0, LABEL, 0),
+            function("__gnu_thumb1_case_uqi", 16, 2),
+        ];
+        let report = arm(&code, &symbols, STACK);
+        assert_eq!(frame(&report, "_start"), Ok(408));
+    }
+
+    #[test]
+    fn an_unknown_jump_can_go_back() {
+        let code = [
+            0xb510, 0x469f, // push {r4, lr}; mov pc, r3
+            0xb410, 0xbc10, 0xbd10, // push {r4}; pop {r4}; pop {r4, pc}
+            0xb0e4, 0x469f, // sub sp, #400; mov pc, r3
+        ];
+        let symbols = [function("_start", 0, 14), ("$t", CODE, 0, LABEL, 0)];
+        // The second jump can go to the code before it, and to itself with a
+        // deeper stack each time. The frame of the first jump is too small.
+        let report = arm(&code, &symbols, STACK);
+        assert!(frame(&report, "_start").unwrap_err().contains("in a loop"));
+    }
+
+    #[test]
+    fn each_reason_has_a_text() {
+        let cases: [(&[u16], &str); 5] = [
+            (&[0xebad, 0x0d00, 0x4770], "gets an unknown value"), // sub.w sp, sp, r0
+            (&[0xb410, 0xe7fd], "grows in a loop"),               // push {r4}; b .-2
+            (&[0xb510], "continues outside"),
+            (&[0xe8df, 0xf000, 0x0101, 0x4770], "jump table"), // tbb [pc, r0]
+            (&[], "no code for this symbol"),
+        ];
+        for (code, text) in cases {
+            let size = 2 * code.len() as u32;
+            let mut sections = vec![loaded(".text", CODE, thumb(code), true)];
+            let mut symbols = vec![function("f", 0, size)];
+            if code.is_empty() {
+                // The file has no contents for this section.
+                sections[0].kind = 8;
+                sections[0].data = vec![0; 4];
+                symbols = vec![function("f", 0, 4)];
+            }
+            let report = image(40, &sections, &symbols, STACK);
+            let cause = frame(&report, "f").unwrap_err();
+            assert!(cause.contains(text), "{cause}");
+        }
+        // An instruction that a RISC-V vendor can define; ret
+        let code = vec![0x0b, 0, 0, 0, 0x82, 0x80];
+        let sections = [loaded(".text", CODE, code, true)];
+        let report = image(243, &sections, &[("f", CODE, 6, FUNCTION, 0)], STACK);
+        let cause = frame(&report, "f").unwrap_err();
+        assert!(cause.contains("unknown instruction"), "{cause}");
+        // The symbol has no Thumb bit.
+        let report = arm(&[0x4770; 2], &[("f", CODE, 4, FUNCTION, 0)], STACK);
+        assert!(frame(&report, "f").unwrap_err().contains("not Thumb"));
+    }
+
+    #[test]
+    fn code_without_a_symbol_is_in_the_report() {
+        let report = arm(&[0x4770, 0xb0e4, 0x4770], &[function("f", 0, 2)], STACK);
+        assert_eq!(report.stack.as_ref().unwrap().not_read, 4);
+        assert!(report.text(false).contains("not checked: 4 bytes of code"));
+        assert!(report.github().contains("::notice title="));
+    }
+
+    const FLASH: &str = "[[forbidden]]\nname = \"a\"\nfrom.sections = [\".text\"]\n\
+                         to.ranges = [\"0x08001000..0x08002000\"]\n";
+
+    #[test]
+    fn a_name_does_not_make_a_veneer() {
+        let code = [
+            0xb510, 0xf000, 0xf801, 0xbd10, // caller: bl get
+            0x4801, 0x6800, 0x4801, 0x4770, // ldr r0, =OTHER; ldr r0, [r0]; ldr r0, =TABLE
+            0x1010, 0x0800, 0x1000, 0x0800,
+        ];
+        for name in ["get_veneer_base", "__get_veneer", "__LongThunk_get"] {
+            let symbols = [
+                function("caller", 0, 8),
+                function(name, 8, 16),
+                ("TABLE", DATA, 16, OBJECT, 1),
+                ("OTHER", DATA + 16, 4, OBJECT, 1),
+            ];
+            let report = arm(&code, &symbols, FLASH);
+            let references = report.forbidden[0].references.iter();
+            let found: Vec<_> = references
+                .map(|reference| (reference.function.as_str(), reference.name.as_deref()))
+                .collect();
+            assert_eq!(found, [(name, Some("OTHER")), (name, Some("TABLE"))]);
+        }
+    }
+
+    #[test]
+    fn a_function_that_is_too_large_is_not_checked() {
+        let mut code = vec![0xd0ff; super::PLACES + 10]; // beq to the next instruction
+        code.push(0x4770);
+        let symbols = [function("f", 0, 2 * code.len() as u32)];
+        let sections = [loaded(".text", CODE, thumb(&code), true)];
+        let report = image(40, &sections, &symbols, &format!("{STACK}\n{FLASH}"));
+        assert!(frame(&report, "f").unwrap_err().contains("too many"));
+        // The walk still reads the code in order.
+        assert_eq!(report.forbidden[0].not_read, 0);
+
+        // The last branch goes over an instruction, to code that is not read.
+        code.pop();
+        code.extend([0xf000, 0x8001, 0x4770, 0x4901, 0x680a, 0x4770]);
+        let symbols = [function("f", 0, 2 * code.len() as u32)];
+        let sections = [loaded(".text", CODE, thumb(&code), true)];
+        let report = image(40, &sections, &symbols, FLASH);
+        assert_eq!(report.forbidden[0].not_read, 6);
+    }
+
+    #[test]
+    fn the_first_part_of_an_address_can_be_outside() {
+        // lui a0, 0x42800; ret
+        let code = vec![0x37, 0x05, 0x80, 0x42, 0x82, 0x80];
+        let sections = [loaded(".text", CODE, code, true)];
+        let symbols = [("f", CODE, 6, FUNCTION, 0)];
+        let references = |end: &str| {
+            let rules = FLASH.replace("0x08001000..0x08002000", &format!("0x42000000..{end}"));
+            let report = image(243, &sections, &symbols, &rules);
+            report.forbidden[0].references.len()
+        };
+        assert_eq!(references("0x42800000"), 0);
+        assert_eq!(references("0x42800001"), 1);
+    }
+
+    #[test]
+    fn an_exception_accepts_the_name_of_the_symbol() {
+        let code = [0x4800, 0x4770, 0x1000, 0x0800]; // ldr r0, =TABLE; bx lr
+        let symbol = "_ZN3app5TABLE17h0123456789abcdefE";
+        let symbols = [function("f", 0, 8), (symbol, DATA, 16, OBJECT, 1)];
+        for target in [symbol, "app::TABLE", "0x08001000", "app::*"] {
+            let rules = format!(
+                "{FLASH}[[forbidden.exception]]\nfunction = \"f\"\n\
+                 target = \"{target}\"\nreason = \"test\""
+            );
+            assert!(arm(&code, &symbols, &rules).passed(), "{target}");
+        }
+        assert!(!arm(&code, &symbols, FLASH).passed());
+    }
+
+    #[test]
+    fn an_exception_can_have_a_lower_limit() {
+        let symbols = [function("f", 0, 4)];
+        let rules = |limit: u32| {
+            format!(
+                "{STACK}\n[[stack.exception]]\nfunction = \"f\"\n\
+                 limit = {limit}\nreason = \"test\""
+            )
+        };
+        let code = [0xb510, 0xbd10]; // push {r4, lr}; pop {r4, pc}
+        let report = arm(&code, &symbols, &rules(4));
+        assert!(!report.passed() && report.unused.is_empty());
+        let report = arm(&code, &symbols, &rules(8));
+        assert!(report.passed() && report.unused.is_empty());
+        // A higher limit is not necessary for this frame.
+        assert_eq!(arm(&code, &symbols, &rules(2000)).unused.len(), 1);
+    }
+
+    #[test]
+    fn each_rule_has_its_own_work_limit() {
+        let code = [vec![0xbf00; 0x7ff], vec![0x4770]].concat();
+        let symbols = [function("f", 0, 0x1000)];
+        let rules = FLASH.repeat(700);
+        let report = arm(&code, &symbols, &rules);
+        assert_eq!(report.forbidden.len(), 700);
+    }
+}

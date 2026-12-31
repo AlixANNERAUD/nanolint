@@ -44,6 +44,8 @@ pub struct Stack {
     pub frames: Vec<Frame>,
     /// The functions without a measure.
     pub not_measured: Vec<NotMeasured>,
+    /// Bytes of code that belong to no function in the symbol table.
+    pub not_read: u32,
 }
 
 /// The largest frame of one function.
@@ -85,8 +87,10 @@ pub struct Asynchronous {
     pub limit: u32,
     /// Number of different bodies in the image.
     pub bodies: usize,
-    /// Closures without debug information. Each one can be an `async` body.
-    pub unknown: Vec<String>,
+    /// Rust functions without debug information. Each one can hold `async` bodies.
+    pub not_checked: Vec<String>,
+    /// Largest number of functions in `not_checked`.
+    pub not_checked_limit: Option<u32>,
     /// The bodies that the image holds more than once. The most expensive is first.
     pub copied: Vec<Copied>,
 }
@@ -198,6 +202,7 @@ impl Report {
         });
         let asynchronous = self.asynchronous.as_ref().map_or(0, |bodies| {
             bodies.copied.iter().filter(|body| body.broken).count()
+                + usize::from(bodies.too_many_not_checked())
         });
         let forbidden: usize = self
             .forbidden
@@ -291,10 +296,27 @@ impl Report {
             if stack.too_many_not_measured() {
                 line("error", "Stack frames not measured", stack.not_measured());
             }
+            let count = stack.without_exception().count();
+            if count > 0 && !stack.too_many_not_measured() {
+                let message = format!("{count} functions have no measure and no exception");
+                line("notice", "Stack frames not measured", message);
+            }
+            if stack.not_read > 0 {
+                let message = format!("{} bytes of code without a symbol", stack.not_read);
+                line("notice", "Stack frames not measured", message);
+            }
         }
         if let Some(bodies) = &self.asynchronous {
             for body in bodies.copied.iter().filter(|body| body.broken) {
                 line("error", "Copied async body", body.to_string());
+            }
+            if let Some(message) = bodies.not_checked() {
+                let level = if bodies.too_many_not_checked() {
+                    "error"
+                } else {
+                    "notice"
+                };
+                line(level, "Async bodies not checked", message);
             }
         }
         for rule in &self.forbidden {
@@ -302,6 +324,15 @@ impl Report {
                 if reference.reason.is_none() {
                     line("error", &rule.name, reference.to_string());
                 }
+            }
+            if !rule.indirect.is_empty() {
+                let count = rule.indirect.len();
+                let message = format!("not checked: {count} indirect calls or jumps");
+                line("notice", &rule.name, message);
+            }
+            if rule.not_read > 0 {
+                let message = format!("not checked: {} bytes of code", rule.not_read);
+                line("notice", &rule.name, message);
             }
         }
         for exception in &self.unused {
@@ -384,6 +415,13 @@ impl Stack {
             )?;
         }
         more(out, self.not_measured.len().saturating_sub(shown))?;
+        if self.not_read > 0 {
+            writeln!(
+                out,
+                "  not checked: {} bytes of code without a symbol",
+                self.not_read
+            )?;
+        }
         writeln!(out)
     }
 }
@@ -402,6 +440,23 @@ impl fmt::Display for Frame {
 }
 
 impl Asynchronous {
+    fn too_many_not_checked(&self) -> bool {
+        self.not_checked_limit
+            .is_some_and(|limit| self.not_checked.len() > limit as usize)
+    }
+
+    fn not_checked(&self) -> Option<String> {
+        let example = self.not_checked.first()?;
+        let mut message = format!(
+            "{} Rust functions without debug information, for example {example}",
+            self.not_checked.len()
+        );
+        if let (true, Some(limit)) = (self.too_many_not_checked(), self.not_checked_limit) {
+            message.push_str(&format!(", the limit is {limit}"));
+        }
+        Some(message)
+    }
+
     fn write(&self, out: &mut String, all: bool) -> fmt::Result {
         writeln!(
             out,
@@ -410,14 +465,6 @@ impl Asynchronous {
             self.bodies,
             self.copied.len()
         )?;
-        if let Some(example) = self.unknown.first() {
-            writeln!(
-                out,
-                "         closures without debug information, which can be async bodies: {}, \
-                 for example {example}",
-                self.unknown.len()
-            )?;
-        }
         let mut hidden = 0;
         for (index, body) in self.copied.iter().enumerate() {
             if !all && index >= SHORT && !body.broken && body.reason.is_none() {
@@ -439,6 +486,19 @@ impl Asynchronous {
             }
         }
         more(out, hidden)?;
+        if let Some(message) = self.not_checked() {
+            let error = if self.too_many_not_checked() {
+                "error  "
+            } else {
+                ""
+            };
+            writeln!(out, "  {error}not checked: {message}")?;
+            if all {
+                for function in &self.not_checked {
+                    writeln!(out, "         {function}")?;
+                }
+            }
+        }
         writeln!(out)
     }
 }

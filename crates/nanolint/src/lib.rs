@@ -19,6 +19,8 @@ pub mod config;
 pub mod decode;
 mod image;
 pub mod report;
+#[cfg(test)]
+mod samples;
 mod walk;
 
 use std::fmt;

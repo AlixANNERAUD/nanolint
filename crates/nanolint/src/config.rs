@@ -30,7 +30,7 @@ pub struct Stack {
     pub limit: u32,
     /// Largest number of functions that the tool did not measure.
     pub not_measured_limit: Option<u32>,
-    /// Functions with an other limit.
+    /// Functions with another limit.
     #[serde(default, rename = "exception")]
     pub exceptions: Vec<StackException>,
 }
@@ -53,7 +53,9 @@ pub struct StackException {
 pub struct Asynchronous {
     /// Most bytes that the extra copies of one body can use.
     pub limit: u32,
-    /// Bodies with an other limit.
+    /// Largest number of Rust functions without debug information.
+    pub not_checked_limit: Option<u32>,
+    /// Bodies with another limit.
     #[serde(default, rename = "exception")]
     pub exceptions: Vec<StackException>,
 }

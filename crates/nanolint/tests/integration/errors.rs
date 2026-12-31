@@ -24,7 +24,7 @@ fn a_wrong_configuration_is_an_error() {
         ("missing-file", "cannot read"),
     ];
     each(|architecture| {
-        // This image has `.text` and `.rodata` with an other name on Xtensa.
+        // This image has `.text` and `.rodata` with another name on Xtensa.
         let xtensa = architecture.addresses == "esp32";
         for (file, message) in files {
             if xtensa && file == "no-function" {
@@ -76,7 +76,7 @@ fn a_wrong_command_is_an_error() {
     });
 }
 
-/// Gives an other type to the symbol table, thus no reader finds it.
+/// Gives another type to the symbol table, thus no reader finds it.
 fn strip(mut image: Vec<u8>) -> Vec<u8> {
     let half = |image: &[u8], at: usize| u16::from_le_bytes([image[at], image[at + 1]]);
     let headers = u32::from_le_bytes(image[32..36].try_into().unwrap()) as usize;

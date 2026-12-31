@@ -101,7 +101,13 @@ fn json_has_the_documented_fields() {
         let stack = &report["stack"];
         assert_eq!(
             keys(stack),
-            ["frames", "limit", "not_measured", "not_measured_limit"]
+            [
+                "frames",
+                "limit",
+                "not_measured",
+                "not_measured_limit",
+                "not_read"
+            ]
         );
         assert_eq!(stack["limit"], 1024);
         assert_eq!(stack["not_measured_limit"], 0);
@@ -128,7 +134,13 @@ fn json_has_the_documented_fields() {
         assert!(report["stack"].is_null());
         assert_eq!(
             keys(&report["async"]),
-            ["bodies", "copied", "limit", "unknown"]
+            [
+                "bodies",
+                "copied",
+                "limit",
+                "not_checked",
+                "not_checked_limit"
+            ]
         );
         let body = &report["async"]["copied"][0];
         assert_eq!(
@@ -178,7 +190,11 @@ fn github_annotations_have_the_right_format() {
         let size = architecture.check("stack", "stack").stack.unwrap().frames[0].size;
         assert_eq!(
             output.out,
-            format!("::error title=Stack frame::{size:>6} bytes  deep, the limit is 1024\n")
+            format!(
+                "::error title=Stack frame::{size:>6} bytes  deep, the limit is 1024\n\
+                 ::notice title=Stack frames not measured::\
+                 1 functions have no measure and no exception\n"
+            )
         );
     });
 }
@@ -189,9 +205,9 @@ fn github_annotations_escape_the_configuration() {
         let rules = architecture.with_addresses("escapes");
         let output = architecture.run("forbidden", &rules, &["-f", "github"]);
         assert_eq!(output.code, 1);
-        // One line for each fault and one for the exception.
+        // One line for each fault, the indirect call, and the exception.
         let lines: Vec<&str> = output.out.lines().collect();
-        assert_eq!(lines.len(), 4, "{}", output.out);
+        assert_eq!(lines.len(), 5, "{}", output.out);
         for line in &lines[..3] {
             assert!(
                 line.starts_with("::error title=flash%3A 100%25%2C no%0D%0Acache::"),
@@ -200,6 +216,11 @@ fn github_annotations_escape_the_configuration() {
         }
         assert_eq!(
             lines[3],
+            "::notice title=flash%3A 100%25%2C no%0D%0Acache::\
+             not checked: 1 indirect calls or jumps"
+        );
+        assert_eq!(
+            lines[4],
             "::warning title=Exception that is not necessary::flash: 100%25, no%0D%0Acache: \
              function \"absent\", reason: 50%25: one,%0D%0A::error::two"
         );
@@ -252,4 +273,20 @@ fn help_and_version_are_not_faults() {
             concat!("nanolint ", env!("CARGO_PKG_VERSION"), "\n")
         );
     }
+}
+
+/// The report is lost if the disk is full, thus this is not a success.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_report_that_cannot_be_written_is_an_error() {
+    each(|architecture| {
+        let full = std::fs::File::create("/dev/full").unwrap();
+        let status = Command::new(PROGRAM)
+            .arg("--configuration")
+            .arg(configuration_path(&architecture.with_addresses("complete")))
+            .arg(architecture.path("correct"))
+            .stdout(full)
+            .status();
+        assert_eq!(status.unwrap().code(), Some(2));
+    });
 }

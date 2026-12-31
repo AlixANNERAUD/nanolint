@@ -13,7 +13,7 @@ fn finds_the_copied_body() {
         // `transfer` and `single`.
         assert_eq!(bodies.bodies, 2);
         // All the closures have debug information.
-        assert!(bodies.unknown.is_empty(), "{:?}", bodies.unknown);
+        assert!(bodies.not_checked.is_empty(), "{:?}", bodies.not_checked);
         assert_eq!(bodies.copied.len(), 1);
         let transfer = &bodies.copied[0];
         assert!(transfer.broken);

@@ -80,6 +80,23 @@ impl<'rules, Rule> Exceptions<'rules, Rule> {
     }
 }
 
+/// The limit for one size, and the exception that gives it. An exception is
+/// necessary if the size is above the usual limit, or if its own limit is lower.
+fn limit<'rules>(
+    exceptions: &mut Exceptions<'rules, StackException>,
+    usual: u32,
+    size: u32,
+    matches: impl Fn(&StackException) -> bool,
+) -> (Option<u32>, Option<&'rules StackException>) {
+    let exception = exceptions.find(|rule| {
+        (size > usual || rule.limit.is_some_and(|limit| limit < usual)) && matches(rule)
+    });
+    match exception {
+        Some(exception) => (exception.limit, Some(exception)),
+        None => (Some(usual), None),
+    }
+}
+
 fn is_function(rule: &StackException, name: &str, symbol: &str) -> bool {
     rule.function.matches(name) || rule.function.matches(symbol)
 }
@@ -93,8 +110,11 @@ fn stack<'image, 'data>(
     let mut exceptions = Exceptions::new(&rules.exceptions);
     let mut frames = Vec::new();
     let mut not_measured = Vec::new();
+    let mut literals = BTreeSet::new();
+    walker.start_check();
     for function in &image.functions {
         let walk = walker.walk(function, &|_, _| false)?;
+        literals.extend(&walk.literals);
         let section = image.stack_sizes.get(&function.address).copied();
         let measured = match (walk.frame, section) {
             (Ok(code), Some(section)) if section > code => Ok((section, Source::StackSizes)),
@@ -106,15 +126,7 @@ fn stack<'image, 'data>(
         let find = |rule: &StackException| is_function(rule, &name, function.symbol);
         match measured {
             Ok((size, source)) => {
-                let exception = if size > rules.limit {
-                    exceptions.find(find)
-                } else {
-                    None
-                };
-                let limit = match exception {
-                    Some(exception) => exception.limit,
-                    None => Some(rules.limit),
-                };
+                let (limit, exception) = limit(&mut exceptions, rules.limit, size, find);
                 frames.push(Frame {
                     function: name,
                     address: function.address,
@@ -150,6 +162,7 @@ fn stack<'image, 'data>(
         not_measured_limit: rules.not_measured_limit,
         frames,
         not_measured,
+        not_read: not_covered(image, &[(0, u32::MAX)], &literals),
     })
 }
 
@@ -171,15 +184,8 @@ fn copies(
         let extra = body.copies[1..]
             .iter()
             .fold(0u32, |sum, copy| sum.saturating_add(copy.size));
-        let exception = if extra > rules.limit {
-            exceptions.find(|rule| rule.function.matches(&body.name))
-        } else {
-            None
-        };
-        let limit = match exception {
-            Some(exception) => exception.limit,
-            None => Some(rules.limit),
-        };
+        let find = |rule: &StackException| rule.function.matches(&body.name);
+        let (limit, exception) = limit(&mut exceptions, rules.limit, extra, find);
         copied.push(Copied {
             function: body.name,
             location: body.location,
@@ -215,7 +221,8 @@ fn copies(
     Asynchronous {
         limit: rules.limit,
         bodies: count,
-        unknown: found.unknown,
+        not_checked: found.not_checked,
+        not_checked_limit: rules.not_checked_limit,
         copied,
     }
 }
@@ -307,21 +314,28 @@ fn forbidden<'image, 'data>(
     let mut called: BTreeSet<u32> = BTreeSet::new();
     let mut from_veneers = Vec::new();
     let mut literals: BTreeSet<u32> = BTreeSet::new();
+    walker.start_check();
     for function in functions {
         let walk = walker.walk(function, &filter)?;
         result.not_read = result.not_read.saturating_add(walk.skipped);
         result.indirect.extend(walk.indirect.iter().copied());
         literals.extend(&walk.literals);
-        let is_veneer = veneers.contains_key(&function.address);
+        let veneer = veneers.get(&function.address).map(|(_, target)| *target);
         for reference in references(image, function, &walk, &veneers) {
-            if is_veneer {
+            if veneer.is_some_and(|target| target | 1 == reference.reference.target | 1) {
                 from_veneers.push((function.address, reference));
                 continue;
             }
             if let Some(veneer) = reference.veneer {
                 called.insert(veneer);
             }
-            accept(&mut result.references, &mut exceptions, function, reference)?;
+            accept(
+                image,
+                &mut result.references,
+                &mut exceptions,
+                function,
+                reference,
+            )?;
         }
     }
     result.not_read = result
@@ -331,7 +345,13 @@ fn forbidden<'image, 'data>(
     for (address, reference) in from_veneers {
         if !called.contains(&address) {
             if let Some(function) = image.function(address) {
-                accept(&mut result.references, &mut exceptions, function, reference)?;
+                accept(
+                    image,
+                    &mut result.references,
+                    &mut exceptions,
+                    function,
+                    reference,
+                )?;
             }
         }
     }
@@ -387,6 +407,7 @@ fn references(
 }
 
 fn accept(
+    image: &Image<'_>,
     references: &mut Vec<Reference>,
     exceptions: &mut Exceptions<'_, ForbiddenException>,
     function: &Function<'_>,
@@ -397,6 +418,7 @@ fn accept(
     }
     let mut reference = named.reference;
     let address = format!("{:#010x}", reference.target);
+    let symbol = image.symbol(reference.target);
     let exception = exceptions.find(|rule| {
         let same_function =
             rule.function.matches(&function.name) || rule.function.matches(function.symbol);
@@ -406,6 +428,7 @@ fn accept(
                     .name
                     .as_ref()
                     .is_some_and(|name| target.matches(name))
+                || symbol.is_some_and(|symbol| target.matches(symbol))
         });
         same_function && same_target
     });

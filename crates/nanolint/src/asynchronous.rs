@@ -53,9 +53,8 @@ const EMPTY: u64 = 16;
 #[derive(Debug)]
 pub struct Found {
     pub bodies: Vec<Body>,
-    /// Closures without debug information. The symbol table gives an `async`
-    /// body the name of a closure, thus each one can be a body.
-    pub unknown: Vec<String>,
+    /// Rust functions without debug information. Each one can hold bodies.
+    pub not_checked: Vec<String>,
 }
 
 /// A source body that the image holds at least one time.
@@ -113,6 +112,15 @@ fn is_rust(symbol: &str) -> bool {
         Some(hash.len() == 16 && hash.bytes().all(|digit| digit.is_ascii_hexdigit()))
     };
     symbol.starts_with("_R") || symbol.starts_with("_ZN") && old() == Some(true)
+}
+
+/// The first crate in a path such as `<app::Task as core::future::Future>::poll`.
+fn crate_name(function: &str) -> Option<&str> {
+    let (path, _) = function.split_once("::")?;
+    let start = path
+        .rfind(|character: char| !character.is_alphanumeric() && character != '_')
+        .map_or(0, |position| position + 1);
+    path.get(start..).filter(|name| !name.is_empty())
 }
 
 fn is_closure(function: &Function<'_>) -> bool {
@@ -180,7 +188,7 @@ struct Search<'image, 'data> {
     /// Position in `bodies` for each name and location.
     keys: HashMap<(String, String), usize>,
     /// By body, address, and number of the same body at the same address in one
-    /// function. A body can start with an other instance of itself. Folded
+    /// function. A body can start with another instance of itself. Folded
     /// functions also have one address, but they are one copy.
     copies: BTreeMap<(usize, u32, u32), Copy>,
     /// Bodies with a copy of their own, and the function that holds it.
@@ -257,6 +265,38 @@ impl<'image, 'data> Search<'image, 'data> {
                 let bytes = section.get(offset.0..).unwrap_or(&[]);
                 self.spend(files_length(bytes).saturating_mul(FILES))?;
             }
+            // The unit also reads its names. Many units can use one long text.
+            for name in [gimli::DW_AT_name, gimli::DW_AT_comp_dir] {
+                let value = root.attr_value(name).map_err(broken)?;
+                let (section, offset) = match value {
+                    Some(AttributeValue::DebugStrRef(offset)) => {
+                        (self.dwarf.debug_str.reader(), offset.0)
+                    }
+                    Some(AttributeValue::DebugLineStrRef(offset)) => {
+                        (self.dwarf.debug_line_str.reader(), offset.0)
+                    }
+                    Some(AttributeValue::DebugStrOffsetsIndex(index)) => {
+                        let format = header.format();
+                        let base = match root.attr_value(gimli::DW_AT_str_offsets_base) {
+                            Ok(Some(AttributeValue::DebugStrOffsetsBase(base))) => base,
+                            _ => gimli::DebugStrOffsetsBase::default_for_encoding_and_file(
+                                header.encoding(),
+                                gimli::DwarfFileType::Main,
+                            ),
+                        };
+                        let offsets = &self.dwarf.debug_str_offsets;
+                        match offsets.get_str_offset(format, base, index) {
+                            Ok(offset) => (self.dwarf.debug_str.reader(), offset.0),
+                            Err(_) => continue,
+                        }
+                    }
+                    _ => continue,
+                };
+                let bytes = section.slice().get(offset..).unwrap_or(&[]);
+                let length = bytes.iter().position(|byte| *byte == 0);
+                // This function reads the name, and then the unit does.
+                self.spend(2 * length.unwrap_or(bytes.len()) as u64)?;
+            }
         }
         let unit = Unit::new_with_abbreviations(&self.dwarf, header, table.content.clone())
             .map_err(broken)?;
@@ -306,12 +346,21 @@ impl<'image, 'data> Search<'image, 'data> {
     ///
     /// The compiler gives no debug information to naked functions and to some
     /// functions of its own. Thus one missing function is not an error, except
-    /// if its name has a closure, as the name of each `async` body has.
+    /// if its name has a closure, as the name of each `async` body has, or if
+    /// its complete crate is missing.
     fn explain_nothing(&self) -> Result<(), Error> {
-        let closure = self.missing().find(|function| is_closure(function));
+        let known: HashSet<&str> = self
+            .functions()
+            .filter(|function| self.described.contains(&function.address))
+            .filter_map(|function| crate_name(&function.name))
+            .collect();
+        let certain = self.missing().find(|function| {
+            is_closure(function)
+                || crate_name(&function.name).is_some_and(|name| !known.contains(name))
+        });
         let count = self.missing().count();
         let most = count > self.functions().count() / 2;
-        let Some(example) = closure.or(self.missing().next().filter(|_| most)) else {
+        let Some(example) = certain.or(self.missing().next().filter(|_| most)) else {
             return Ok(());
         };
         Err(Error::new(format!(
@@ -323,8 +372,8 @@ impl<'image, 'data> Search<'image, 'data> {
 
     /// Puts the copies in their bodies.
     fn finish(mut self) -> Found {
-        let unknown = self.missing().filter(|function| is_closure(function));
-        let unknown = unknown.map(|function| function.name.clone()).collect();
+        let missing = self.missing();
+        let not_checked = missing.map(|function| function.name.clone()).collect();
         for ((body, ..), copy) in self.copies {
             let shared = copy
                 .shared
@@ -336,7 +385,7 @@ impl<'image, 'data> Search<'image, 'data> {
         self.bodies.retain(|body| !body.copies.is_empty());
         Found {
             bodies: self.bodies,
-            unknown,
+            not_checked,
         }
     }
 
@@ -792,6 +841,7 @@ fn readable(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::samples::{FUNCTION, Section, Symbol, elf, loaded};
 
     #[test]
     fn only_async_names_are_asynchronous() {
@@ -950,7 +1000,7 @@ mod tests {
             &[
                 5, 0x1d, 1, 0x31, 0x13, 0x11, 0x01, 0x12, 0x06, 0x57, 0x0b, 0, 0,
             ],
-            &[6, 0x11, 0, 0xb1, 0x42, 0x07, 0, 0], // The entries are in an other file.
+            &[6, 0x11, 0, 0xb1, 0x42, 0x07, 0, 0], // The entries are in another file.
             &[0],
         ]
         .concat();
@@ -964,73 +1014,25 @@ mod tests {
         lines[0] = lines.len() as u8 - 4;
         lines[6] = lines.len() as u8 - 10;
 
-        let mut names = vec![0];
-        let mut symbols = vec![0; 16];
-        for (name, address, size) in functions {
-            for word in [names.len() as u32, address | 1, *size] {
-                symbols.extend(word.to_le_bytes());
-            }
-            symbols.extend([2, 0, 1, 0]);
-            names.extend(name.as_bytes());
-            names.push(0);
-        }
         let start = functions.iter().map(|function| function.1).min().unwrap();
-        // Name, kind, flags, address, contents, linked section.
-        let sections = [
-            (".text", 1, 6, start, vec![0; 256], 0),
-            (".debug_info", 1, 0, 0, unit, 0),
-            (".debug_abbrev", 1, 0, 0, abbreviations, 0),
-            (".debug_line", 1, 0, 0, lines, 0),
-            (".symtab", 2, 0, 0, symbols, 6),
-            (".strtab", 3, 0, 0, names, 0),
-        ];
-        let mut content = Vec::new();
-        let mut headers = vec![0; 40];
-        let mut texts = vec![0];
-        let mut header = |name: usize, kind, flags, address, offset: usize, size: usize, link| {
-            let entry = if kind == 2 { 16 } else { 0 };
-            let offset = 52 + offset as u32;
-            let words = [
-                name as u32,
-                kind,
-                flags,
-                address,
-                offset,
-                size as u32,
-                link,
-                0,
-                1,
-                entry,
-            ];
-            headers.extend(words.map(u32::to_le_bytes).as_flattened());
+        let symbols: Vec<Symbol<'_>> = functions
+            .iter()
+            .map(|(name, address, size)| (*name, address | 1, *size, FUNCTION, 0))
+            .collect();
+        let other = |name, data| Section {
+            name,
+            kind: 1,
+            flags: 0,
+            address: 0,
+            data,
         };
-        for (name, kind, flags, address, data, link) in &sections {
-            header(
-                texts.len(),
-                *kind,
-                *flags,
-                *address,
-                content.len(),
-                data.len(),
-                *link,
-            );
-            texts.extend(name.as_bytes());
-            texts.push(0);
-            content.extend(data);
-        }
-        header(0, 3, 0, 0, content.len(), texts.len(), 0);
-        content.extend(texts);
-        content.resize(content.len().next_multiple_of(4), 0);
-
-        let mut file = b"\x7fELF\x01\x01\x01\0\0\0\0\0\0\0\0\0\x02\0\x28\0".to_vec();
-        for word in [1, start, 0, 52 + content.len() as u32, 0] {
-            file.extend(word.to_le_bytes());
-        }
-        for half in [52u16, 0, 0, 40, 8, 7] {
-            file.extend(half.to_le_bytes());
-        }
-        file.extend(content);
-        file.extend(headers);
+        let sections = [
+            loaded(".text", start, vec![0; 256], true),
+            other(".debug_info", unit),
+            other(".debug_abbrev", abbreviations),
+            other(".debug_line", lines),
+        ];
+        let file = elf(40, &sections, &symbols);
         find(&Image::parse(&file).unwrap())
     }
 
@@ -1161,6 +1163,37 @@ mod tests {
     }
 
     #[test]
+    fn compressed_debug_information_is_an_error() {
+        // The header of a section that is compressed with zlib.
+        let header = [1u32, 4, 1].map(u32::to_le_bytes).as_flattened().to_vec();
+        let compressed = Section {
+            name: ".debug_info",
+            kind: 1,
+            flags: 0x800,
+            address: 0,
+            data: header,
+        };
+        let sections = [loaded(".text", CODE, vec![0; 4], true), compressed];
+        let file = elf(40, &sections, &[("a", CODE | 1, 4, FUNCTION, 0)]);
+        let error = find(&Image::parse(&file).unwrap()).unwrap_err();
+        assert!(error.to_string().contains("is compressed"), "{error}");
+    }
+
+    #[test]
+    fn finds_the_crate_of_a_function() {
+        for (function, name) in [
+            ("app::main", Some("app")),
+            ("<app::Task as core::future::Future>::poll", Some("app")),
+            ("<&mut app::Task<core::Type> as a::B>::c", Some("app")),
+            ("<[app::Item]>::len", Some("app")),
+            ("main", None),
+            ("::main", None),
+        ] {
+            assert_eq!(crate_name(function), name, "{function}");
+        }
+    }
+
+    #[test]
     fn missing_debug_information_is_not_an_empty_result() {
         let symbol = "_RNvCs1cgx60FFpT8_3app4main";
         let error = search(&[(symbol, CODE, 40)], Information::new()).unwrap_err();
@@ -1179,6 +1212,14 @@ mod tests {
             assert_eq!(bodies.is_ok(), correct, "{symbol}");
         }
 
+        // `core` has debug information, but the crate `app` has none.
+        let core = ("_RNvCs1cgx60FFpT8_4core4main", CODE + 40, 40);
+        let mut information = Information::new();
+        information.function(0, CODE + 40, 40);
+        information.end();
+        let error = search(&[(symbol, CODE, 40), core], information).unwrap_err();
+        assert!(error.to_string().contains("app::main"), "{error}");
+
         // With at least one body, the closure is in the result.
         let mut information = Information::new();
         let body = information.body("{async_fn#0}", 1);
@@ -1187,7 +1228,7 @@ mod tests {
         let closure = ("_RNCNvCs1cgx60FFpT8_3app4main0B3_", CODE, 40);
         let found = search_all(&[closure, known], information).unwrap().unwrap();
         assert_eq!(found.bodies.len(), 1);
-        assert_eq!(found.unknown, ["app::main::{closure#0}"]);
+        assert_eq!(found.not_checked, ["app::main::{closure#0}"]);
 
         let mut information = Information::default();
         information.entry(6, &[&[1; 8]]);
