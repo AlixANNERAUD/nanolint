@@ -134,6 +134,8 @@ pub struct Walk {
     returns: bool,
     /// Targets of the direct calls and of the jumps to other functions.
     callees: BTreeSet<u32>,
+    /// Addresses of the words that the code read from literal pools.
+    pub literals: BTreeSet<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,6 +246,7 @@ impl<'image, 'data> Walker<'image, 'data> {
             skipped: 0,
             returns: false,
             callees: BTreeSet::new(),
+            literals: BTreeSet::new(),
         };
         if function.foreign {
             walk.frame = Err(Reason::Foreign);
@@ -267,7 +270,6 @@ impl<'image, 'data> Walker<'image, 'data> {
                 visited: BTreeMap::new(),
                 made: BTreeMap::new(),
                 used: BTreeSet::new(),
-                literals: BTreeSet::new(),
                 unknown_jump: None,
                 work: &mut self.work,
                 endless: &self.endless,
@@ -379,7 +381,6 @@ struct Path<'walk, 'data> {
     made: BTreeMap<u32, u32>,
     /// Instructions in `made` whose address an other reference explains.
     used: BTreeSet<u32>,
-    literals: BTreeSet<u32>,
     /// The state at the jumps to unknown addresses.
     unknown_jump: Option<(u32, State)>,
     work: &'walk mut u64,
@@ -456,7 +457,7 @@ impl Path<'_, '_> {
                     continue;
                 }
             }
-            let literal = self.literals.range(..=address).next_back();
+            let literal = self.walk.literals.range(..=address).next_back();
             if let Some(literal) = literal.filter(|literal| address - **literal < 4) {
                 address = literal.saturating_add(4);
                 continue;
@@ -765,7 +766,7 @@ impl Path<'_, '_> {
 
     /// The word in a literal pool.
     fn literal(&mut self, at: u32, address: u32) -> Value {
-        self.literals.insert(address);
+        self.walk.literals.insert(address);
         match self.image.word(address) {
             Some(value) => self.make(at, value, Some(false)),
             None => Value::Unknown,

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::Error;
 use crate::asynchronous::{self, Found};
 use crate::config::{Area, Configuration, Forbidden, ForbiddenException, StackException};
+use crate::decode::Architecture;
 use crate::image::{Function, Image};
 use crate::report::{
     Asynchronous, Copied, Copy, Exception, Forbid, Frame, NotMeasured, Reference, Report, Source,
@@ -301,14 +302,16 @@ fn forbidden<'image, 'data>(
         functions: functions.len(),
         references: Vec::new(),
         indirect: Vec::new(),
-        not_read: not_covered(image, &from),
+        not_read: 0,
     };
     let mut called: BTreeSet<u32> = BTreeSet::new();
     let mut from_veneers = Vec::new();
+    let mut literals: BTreeSet<u32> = BTreeSet::new();
     for function in functions {
         let walk = walker.walk(function, &filter)?;
         result.not_read = result.not_read.saturating_add(walk.skipped);
         result.indirect.extend(walk.indirect.iter().copied());
+        literals.extend(&walk.literals);
         let is_veneer = veneers.contains_key(&function.address);
         for reference in references(image, function, &walk, &veneers) {
             if is_veneer {
@@ -321,6 +324,9 @@ fn forbidden<'image, 'data>(
             accept(&mut result.references, &mut exceptions, function, reference)?;
         }
     }
+    result.not_read = result
+        .not_read
+        .saturating_add(not_covered(image, &from, &literals));
     // A veneer that no direct call uses is still a way out.
     for (address, reference) in from_veneers {
         if !called.contains(&address) {
@@ -409,8 +415,9 @@ fn accept(
 }
 
 /// Counts the bytes of the executable sections in `from` that no symbol
-/// covers. The walk does not read them. Padding does not count.
-fn not_covered(image: &Image<'_>, from: &[(u32, u32)]) -> u32 {
+/// covers. The walk does not read them. Padding does not count, and the literal
+/// pools that the code read do not count.
+fn not_covered(image: &Image<'_>, from: &[(u32, u32)], literals: &BTreeSet<u32>) -> u32 {
     let mut total = 0u32;
     for section in image.sections.iter().filter(|section| section.executable) {
         let end = u64::from(section.address) + section.data.len() as u64;
@@ -430,10 +437,24 @@ fn not_covered(image: &Image<'_>, from: &[(u32, u32)]) -> u32 {
                 _ => end,
             };
             while position < gap {
-                let offset = (position - u64::from(section.address)) as usize;
-                let word = &section.data[offset..section.data.len().min(offset + 2)];
+                // An Xtensa function can end at an odd address. Read to the next
+                // even one, and not into the next function.
+                let after = gap.min((position | 1) + 1);
+                let start = u64::from(section.address);
+                let rest = &section.data[(position - start) as usize..(gap - start) as usize];
+                if image.architecture == Architecture::Xtensa {
+                    if let Some(nop) = XTENSA_NOPS.iter().find(|nop| rest.starts_with(nop)) {
+                        position += nop.len() as u64;
+                        continue;
+                    }
+                }
+                let word = &rest[..(after - position) as usize];
                 let address = position as u32;
-                if !is_padding(word) && overlaps(from, address, address) && !image.is_data(address)
+                let literal = literals.range(..=address).next_back();
+                if !is_padding(word)
+                    && overlaps(from, address, address)
+                    && !image.is_data(address)
+                    && literal.is_none_or(|literal| address - literal >= 4)
                 {
                     total = total.saturating_add(word.len() as u32);
                 }
@@ -448,7 +469,10 @@ fn not_covered(image: &Image<'_>, from: &[(u32, u32)]) -> u32 {
     total
 }
 
-/// Zeros, the `nop` instructions, and the trap instruction that LLD uses.
+/// `nop` and `nop.n`, which the assembler puts between two functions.
+const XTENSA_NOPS: [&[u8]; 2] = [&[0xf0, 0x20, 0x00], &[0x3d, 0xf0]];
+
+/// Zeros, the `nop` instructions of Arm and RISC-V, and the trap instruction that LLD uses.
 fn is_padding(word: &[u8]) -> bool {
     matches!(
         word,
