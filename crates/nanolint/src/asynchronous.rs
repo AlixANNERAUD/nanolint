@@ -397,15 +397,8 @@ impl<'image> Search<'image, '_> {
         let name = &name[..end.unwrap_or(name.len()).min(PATH)];
         complete.push_str(&String::from_utf8_lossy(name));
         let name = readable(&complete);
-        let Some(location) = self.location(unit, entry)? else {
-            // The names of all the bodies are then equal.
-            return Err(Error::new(
-                "the debug information has only line tables. \
-                 Set `debug = true` in the Cargo profile"
-                    .into(),
-            ));
-        };
-        let location = readable(&location);
+        let location = self.location(unit, entry)?;
+        let location = readable(&location.unwrap_or_default());
         let instance = match self.attribute(unit, entry, gimli::DW_AT_linkage_name)? {
             Some(symbol) if symbol.len() <= SYMBOL => {
                 self.spend((symbol.len() as u64).saturating_mul(PARSE))?;
@@ -530,6 +523,14 @@ impl<'image> Search<'image, '_> {
         let Some(definition) = self.definitions.get(&definition) else {
             return Ok(());
         };
+        if self.bodies[definition.body].location.is_empty() {
+            // With line tables only, all the bodies have the same name.
+            return Err(Error::new(
+                "the debug information does not say where the async bodies are in the source. \
+                 Set `debug = \"limited\"` or `debug = true` in the Cargo profile"
+                    .into(),
+            ));
+        }
         let number = self
             .repeated
             .entry((definition.body, address))

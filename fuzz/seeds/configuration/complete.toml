@@ -1,0 +1,22 @@
+[stack]
+limit = 1024
+not-measured-limit = 3
+[[stack.exception]]
+function = "app::*"
+limit = 2048
+reason = "a"
+
+[async]
+limit = 0
+[[async.exception]]
+function = "a*b"
+reason = "b"
+
+[[forbidden]]
+name = ".iram0"
+from.sections = [".iram*", "*0"]
+to.ranges = ["0x4200_0000..0x4280_0000", "1..2"]
+[[forbidden.exception]]
+function = "*"
+target = "0x42000000"
+reason = "c"
