@@ -11,7 +11,7 @@ A command line tool that reads a linked ELF firmware image and fails CI when the
 
 The compiler proves that your program has no data race, then places the interrupt handler in a flash memory that is switched off. Memory safe, right up to the point where there is no memory.
 
-It reads the final image, thus it needs no compiler plugin, no nightly compiler and no build directory. It works with Rust, C and assembly, for Arm Thumb (Cortex-M), RISC-V 32-bit, and Xtensa (ESP32, ESP32-S2, ESP32-S3).
+It reads the final image, thus it needs no compiler plugin, no nightly compiler and no build directory. It works with Rust, C and assembly, for Arm Thumb (Cortex-M), RISC-V 32-bit, and Xtensa (ESP32, ESP32-S3).
 
 ## Use
 
@@ -39,6 +39,7 @@ reason = "Runs one time at the start, when the stack is empty."
 
 [async]
 limit = 512              # Most bytes that the extra copies of one body can use.
+not-checked-limit = 0    # Most Rust functions without debug information.
 
 [[forbidden]]
 name = "Code in RAM must not use the flash"
@@ -97,15 +98,31 @@ In GitHub Actions:
 - run: nanolint --format github target/thumbv7em-none-eabihf/release/firmware
 ```
 
-GitHub shows at most 10 errors and 10 warnings for each step. The exit code does not depend on this.
+Each fault is an error, each exception that is not necessary is a warning, and what the tool could not check is a notice. GitHub shows at most 10 of each for one step. The exit code does not depend on this.
+
+The JSON report has these fields. Addresses and sizes are numbers. A field that does not apply is `null`. The number `schema` changes when a program that reads the report must change.
+
+| Field | Contents |
+| --- | --- |
+| `schema`, `passed`, `broken` | The version of this format (1), the result, and the number of faults. |
+| `stack` | `limit`, `not_measured_limit`, `not_read` (bytes of code without a symbol), and two lists. |
+| `stack.frames[]` | `function`, `address`, `size`, `source` (`code` or `.stack_sizes`), `limit`, `broken`, `reason`. |
+| `stack.not_measured[]` | `function`, `address`, `cause`, `reason`. |
+| `async` | `limit`, `bodies` (number of different bodies), `not_checked_limit`, `not_checked` (names of functions without debug information), `copied`. |
+| `async.copied[]` | `function`, `location`, `extra`, `limit`, `broken`, `reason`, and `copies[]` with `address`, `size`, `inlined_in`, `instance`. |
+| `forbidden[]` | `name`, `functions` (number), `indirect` (addresses), `not_read` (bytes of code that the tool did not read), `references`. |
+| `forbidden[].references[]` | `function`, `at`, `kind` (`call`, `jump`, `read`, `write` or `address`), `target`, `name`, `through` (veneer), `reason`. |
+| `unused_exceptions[]` | `check`, `function`, `target`, `reason`. |
+
+`reason` is the reason of the exception that applies. A reference without a reason is a fault.
 
 ## Rules
 
 A check runs only if its table is in the file. An unknown key is an error.
 
-**Names.** `function` and `target` compare with the complete name, and `*` replaces any text. Names are demangled, for example `core::fmt::write`. The name in the symbol table also matches.
+**Names.** `function` and `target` compare with the complete name, and `*` replaces any text. Names are demangled, for example `core::fmt::write`. The name in the symbol table also matches, except in `[async]`, where a body can have many symbols. A `target` can also be an address with eight digits, such as `0x08000010`.
 
-**Exceptions.** Each exception must have a `reason`. If an exception is not necessary, the report gives a warning. The exit code does not change. An exception with a `limit` still fails above that limit.
+**Exceptions.** Each exception must have a `reason`. If an exception is not necessary, the report gives a warning. The exit code does not change. An exception with a `limit` still fails above that limit, which can be lower than the limit of the table. If more than one exception matches, the first one applies.
 
 **Areas.** `from` and `to` take `sections`, `ranges`, or both. The end of a range is not in the range. A section pattern that matches nothing is an error, because a rule with a wrong name would never fail. Some chips map one memory at more than one address: give all the ranges.
 
@@ -120,13 +137,13 @@ Ranges of the external flash for some chips. The technical reference manual of t
 
 ## What the numbers mean
 
-**Frame.** The largest distance between the stack pointer at the entry of a function and the stack pointer at any later point of this function. It includes the saved registers and the arguments that the function pushes. It does not include the functions that it calls, or the registers that an exception saves. The tool follows the machine code on all the paths. When two paths disagree it takes the deeper one, and for a frame with a large alignment it adds the largest possible padding. Thus a frame can be too large but not too small. If the image has the section `.stack_sizes`, the tool uses it for the functions that it cannot follow, and takes the larger number when both exist. The report marks these numbers.
+**Frame.** The largest distance between the stack pointer at the entry of a function and the stack pointer at any later point of this function. It includes the saved registers and the arguments that the function pushes. It does not include the functions that it calls, or the registers that an exception saves. The tool follows the machine code on all the paths. When two paths disagree it takes the deeper one, and for a frame with a large alignment it adds the largest possible padding. Thus a frame from the code can be too large but not too small. If a function jumps to another function or continues in it, the frame of that function is separate. If the image has the section `.stack_sizes`, the tool uses it for the functions that it cannot follow, and takes the larger number when both exist. The report marks these numbers. The compiler does not count what inline assembly allocates.
 
 **Not measured.** The function allocates a variable size, switches the stack, has an instruction that the tool does not know, or is not Thumb code. The report gives the reason and the address. Set `not-measured-limit` to fail when there are too many of them.
 
-**Copy.** One place in the image that holds the machine code of an `async` function, block or closure of the source. It is a function, or a body that the compiler inlined in an other function. Instances with different generic parameters are copies of the same source body. Functions that the linker folded to one address are one copy. The size of a copy includes the code that the compiler inlined in it. The cost is the sum of all the copies except the largest one. The code that drops a future is not part of its body.
+**Copy.** One place in the image that holds the machine code of an `async` function, block or closure of the source. It is a function, or a body that the compiler inlined in another function. Instances with different generic parameters are copies of the same source body. Functions that the linker folded to one address are one copy. The size of a copy includes the code that the compiler inlined in it. The cost is the sum of all the copies except the largest one. The code that drops a future is not part of its body.
 
-**Reference.** A direct call or jump, a read or a write at an address that the code makes from constants, and an address that the code makes for an other use. The tool finds literal pools, pairs of instructions, addresses relative to the global pointer, and the veneers of the linkers. It does not know what the code does with an address, thus a number that looks like a forbidden address is also a fault. Write an exception for it.
+**Reference.** A direct call or jump, a read or a write at an address that the code makes from constants, and an address that the code makes for another use. The tool finds literal pools, pairs of instructions, addresses relative to the global pointer, and the veneers of the linkers. It does not know what the code does with an address, thus a number that looks like a forbidden address is also a fault. Write an exception for it.
 
 ## Limits
 
@@ -134,17 +151,18 @@ Ranges of the external flash for some chips. The technical reference manual of t
 - Data: pointers in tables are not references. A table in RAM can point to a function in the flash.
 - Only the code in `from` is checked. If it calls code that is not in `from` and not in `to`, the tool does not look there.
 - An immediate number that one instruction makes, such as `mov.w r0, #0x08000000`, is a reference only if the code uses it as an address.
-- Assembly code: a function without a type in the symbol table is listed as a label. A function without a size ends at the next symbol. The report counts the bytes that no symbol covers.
+- Assembly code: a function without a type in the symbol table is listed as a label. A function without a size ends at the next symbol. The report counts the bytes that no symbol covers, but only in sections that the file marks as code.
 - The image must have its symbol table. The check of `async` bodies also needs debug information: set `debug = true` or `debug = "limited"` in the Cargo profile. The value `"line-tables-only"` is not sufficient. The debug information stays in the ELF file and does not use flash. This check works only for Rust.
 - The debug information must not be compressed.
-- Closures without debug information: each one can be an `async` body that the tool does not see. The report counts them.
+- Rust functions without debug information can hold `async` bodies that the tool does not see. The report counts them, and `not-checked-limit` makes them a fault. If it finds no body at all and a complete crate has no debug information, the tool stops with an error.
 - The tool does not add the frames of a call chain. For this, see [`cargo-call-stack`](https://github.com/japaric/cargo-call-stack).
 - Arm A32 and A64, 64-bit RISC-V and big-endian images are not supported.
 - RISC-V vendor extensions are unknown instructions.
+- No image for the ESP32-S2 was tested.
 
 ## Measurements
 
-All the numbers are from 31 December 2026. Each script is in the repository. `frames.py`, `images.py` and `embassy.sh` download their input; `references.py` and `compare.py` read the images of `images.py`.
+All the numbers are from 31 December 2026 and 1 January 2027, with `nanolint` built by Rust 1.100.0 in the release profile, on Linux for Arm (`aarch64-unknown-linux-gnu`). Each script is in the repository. `frames.py`, `images.py` and `embassy.sh` download their input; `references.py` and `compare.py` read the images of `images.py`.
 
 **Frames.** `tools/measure/frames.py` compiles SQLite 3.55.0 (one C file) and compares each frame with the number of the compiler (`-fstack-usage`). No function was left without a measure.
 
@@ -164,17 +182,17 @@ All the numbers are from 31 December 2026. Each script is in the repository. `fr
 - Larger, with `-msave-restore`: the library function `__riscv_save` allocates 64 bytes for a moment, and GCC counts only what stays.
 - Smaller, with `-msave-restore`: GCC reports 16 bytes for 203 functions that have no stack instruction.
 
-**Public images.** `tools/measure/images.py` checks the MicroPython 1.30.0 images for three chips, each of about 20 MB. The limit is 1024 bytes, and the code in `.iram0.text` must not use the flash. The computer has 8 Arm cores, and the tool uses one.
+**Public images.** `tools/measure/images.py` checks the MicroPython 1.30.0 images for three chips, each of about 20 MB. The limit is 1024 bytes, and the code in `.iram0.text` must not use the flash. The tool uses one processor core.
 
 | Image | Architecture | Functions measured | Not measured | References to the flash | Time | Memory |
 | --- | --- | --- | --- | --- | --- | --- |
-| `ESP32_GENERIC` | Xtensa | 9202 | 49 | 312 | 0.26 s | 28 MiB |
-| `ESP32_GENERIC_S3` | Xtensa | 9448 | 51 | 293 | 0.26 s | 29 MiB |
-| `ESP32_GENERIC_C3` | RISC-V | 9877 | 33 | 267 | 0.29 s | 29 MiB |
+| `ESP32_GENERIC` | Xtensa | 9200 | 51 | 312 | 0.23 s | 28 MiB |
+| `ESP32_GENERIC_S3` | Xtensa | 9446 | 53 | 293 | 0.22 s | 29 MiB |
+| `ESP32_GENERIC_C3` | RISC-V | 9877 | 33 | 267 | 0.24 s | 30 MiB |
 
-The functions without a measure are assembly code and functions with a stack of variable size. The references are not a list of faults: for example, the start code in this section runs while the flash is on.
+The functions without a measure are assembly code and functions with a stack of variable size. The Xtensa images also have about 22 KB of code without a symbol, most of it between the functions of the Wi-Fi library, and the report says so. The references are not a list of faults: for example, the start code in this section runs while the flash is on.
 
-**References.** `tools/measure/references.py` compares the same rule with the text of GNU `objdump` (2.44 for RISC-V, 2.46 for Xtensa). 332 functions have a reference in both. 3 functions have one only in `objdump`: it read padding and tables as instructions. 5 functions have one only in `nanolint`.
+**References.** `tools/measure/references.py` compares the same rule with the text of GNU `objdump` (2.44 for RISC-V, 2.46 for Xtensa). 332 functions have a reference in both, and 307 of them have the same set of addresses. In the other 25, the addresses that only `objdump` has come from data that it read as instructions. 3 functions have one only in `objdump`: it read padding and tables as instructions. 5 functions have one only in `nanolint`.
 
 **Asynchronous bodies.** `tools/measure/embassy.sh` builds examples of [Embassy](https://github.com/embassy-rs/embassy) with their own release profile (opt-level `s`, Rust 1.101.0). It compares each body with a second count, from the text of `llvm-dwarfdump`. All the addresses and sizes agree.
 
