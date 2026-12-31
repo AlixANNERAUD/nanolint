@@ -8,6 +8,10 @@ updates:
       prefix: build
       prefix-development: build
       include: scope
+    ignore:
+      # Newer versions need Rust 1.88. The minimum of this project is 1.85.
+      - dependency-name: gimli
+        versions: [">=0.33"]
     groups:
       cargo:
         patterns: ["*"]
