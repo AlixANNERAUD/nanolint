@@ -212,25 +212,14 @@ BODY_NAME = b"\0{async_fn#0}\0"
 
 def shared_abbreviations():
     """Pairs of units use one table, each pair from an other entry."""
-    entry = abbreviation(1, 0x11, 0)
-    count = SIZE // len(entry)
-    pairs = min(count, 32000)
-    information = b"".join(
-        unit(b"\1", index * len(entry)) for _ in range(2) for index in range(pairs)
-    )
-    codes = b"".join(leb(1 + index % 100) + leb(0x11) + b"\0\0\0" for index in range(count))
-    return debug(information, codes[: count * 5] + b"\0")
-
-
-def distinct_abbreviations():
-    """The same, with codes that make each table large in memory."""
+    code = lambda index: leb((1 << 14) + index)
     count = SIZE // 7
-    codes = b"".join(leb((1 << 14) + index) + leb(0x11) + b"\0\0\0" for index in range(count))
-    width = len(leb(1 << 14)) + 4
+    table = b"".join(code(index) + leb(0x11) + b"\0\0\0" for index in range(count))
+    width = len(code(0)) + 4
     information = b"".join(
-        unit(leb((1 << 14) + index), index * width) for _ in range(2) for index in range(20000)
+        unit(code(index), index * width) for _ in range(2) for index in range(20000)
     )
-    return debug(information, codes + b"\0")
+    return debug(information, table + b"\0")
 
 
 def shared_files():
@@ -317,9 +306,8 @@ CASES = {
     ],
     "stack": [overlapping_functions, overlapping_data, branches, many_names, long_symbol],
     "async": [
-        shared_abbreviations, distinct_abbreviations, shared_files, empty_attributes,
-        few_empty_attributes, shared_symbol, shared_text, shared_path, deep_tree, shared_ranges,
-        inlined_copies,
+        shared_abbreviations, shared_files, empty_attributes, few_empty_attributes,
+        shared_symbol, shared_text, shared_path, deep_tree, shared_ranges, inlined_copies,
     ],
 }
 

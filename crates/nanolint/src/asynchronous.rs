@@ -39,8 +39,10 @@ const ENTRY: usize = 128;
 const WORK: u64 = 1 << 32;
 /// Cost of one entry in a list of ranges.
 const RANGE: u64 = 16;
-/// Cost of one byte in a table of abbreviations or in a symbol.
-const PARSE: u64 = 16;
+/// Cost of one byte in a table of abbreviations.
+const TABLE: u64 = 48;
+/// Cost of one byte in a symbol that the tool makes readable.
+const DEMANGLE: u64 = 16;
 /// Cost of one byte in the list of source files of a unit.
 const FILES: u64 = 4;
 /// Attributes without a byte in the entry. Only a file that is made to waste
@@ -216,7 +218,7 @@ impl<'image> Search<'image, '_> {
                 let section = self.dwarf.debug_abbrev.reader().slice();
                 let bytes = section.get(offset.0..).unwrap_or(&[]);
                 let (length, empty) = measure(bytes);
-                self.spend((length as u64).saturating_mul(PARSE))?;
+                self.spend((length as u64).saturating_mul(TABLE))?;
                 Table {
                     offset,
                     content: Arc::new(
@@ -401,7 +403,7 @@ impl<'image> Search<'image, '_> {
         let location = readable(&location.unwrap_or_default());
         let instance = match self.attribute(unit, entry, gimli::DW_AT_linkage_name)? {
             Some(symbol) if symbol.len() <= SYMBOL => {
-                self.spend((symbol.len() as u64).saturating_mul(PARSE))?;
+                self.spend((symbol.len() as u64).saturating_mul(DEMANGLE))?;
                 demangle(&String::from_utf8_lossy(symbol))
             }
             _ => name.clone(),
@@ -851,5 +853,288 @@ mod tests {
     #[test]
     fn control_characters_do_not_reach_the_report() {
         assert_eq!(readable("a\nb\u{1b}[c"), "a\u{fffd}b\u{fffd}[c");
+    }
+
+    const CODE: u32 = 0x0800_0000;
+
+    /// Entries of the debug information. The first entry of each unit is at 11.
+    #[derive(Default)]
+    struct Information(Vec<u8>);
+
+    impl Information {
+        fn new() -> Self {
+            // The unit, with the offset of its source files.
+            Self(vec![1, 0, 0, 0, 0])
+        }
+
+        /// Adds an entry and returns its offset in the unit.
+        fn entry(&mut self, code: u8, parts: &[&[u8]]) -> u32 {
+            let offset = 11 + self.0.len() as u32;
+            self.0.push(code);
+            self.0.extend(parts.concat());
+            offset
+        }
+
+        fn body(&mut self, name: &str, line: u8) -> u32 {
+            self.entry(2, &[name.as_bytes(), &[0, 1, line]])
+        }
+
+        fn body_without_location(&mut self, name: &str) -> u32 {
+            self.entry(3, &[name.as_bytes(), &[0]])
+        }
+
+        /// The entries until `end` are in the function.
+        fn function(&mut self, body: u32, address: u32, size: u32) {
+            let words = [body, address, size].map(u32::to_le_bytes);
+            self.entry(4, &[words.as_flattened()]);
+        }
+
+        /// The entries until `end` are in the inlined body.
+        fn inlined(&mut self, body: u32, address: u32, size: u32, column: u8) {
+            let words = [body, address, size].map(u32::to_le_bytes);
+            self.entry(5, &[words.as_flattened(), &[column]]);
+        }
+
+        fn end(&mut self) {
+            self.0.push(0);
+        }
+    }
+
+    /// Finds the bodies in an image. Each function has a symbol, an address and a size.
+    fn search(
+        functions: &[(&str, u32, u32)],
+        information: Information,
+    ) -> Result<Option<Vec<Body>>, Error> {
+        let abbreviations = [
+            &[1, 0x11, 1, 0x10, 0x17, 0, 0][..],
+            &[2, 0x2e, 0, 0x03, 0x08, 0x3a, 0x0b, 0x3b, 0x0b, 0, 0],
+            &[3, 0x2e, 0, 0x03, 0x08, 0, 0],
+            &[4, 0x2e, 1, 0x31, 0x13, 0x11, 0x01, 0x12, 0x06, 0, 0],
+            &[
+                5, 0x1d, 1, 0x31, 0x13, 0x11, 0x01, 0x12, 0x06, 0x57, 0x0b, 0, 0,
+            ],
+            &[6, 0x11, 0, 0xb1, 0x42, 0x07, 0, 0], // The entries are in an other file.
+            &[0],
+        ]
+        .concat();
+        let mut unit = (information.0.len() as u32 + 7).to_le_bytes().to_vec();
+        unit.extend([4, 0, 0, 0, 0, 0, 4]);
+        unit.extend(information.0);
+        // One source file, `a.rs`.
+        let mut lines = vec![33, 0, 0, 0, 4, 0, 27, 0, 0, 0];
+        lines.extend([1, 1, 1, 0xfb, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]);
+        lines.extend(*b"\0a.rs\0\0\0\0\0");
+        lines[0] = lines.len() as u8 - 4;
+        lines[6] = lines.len() as u8 - 10;
+
+        let mut names = vec![0];
+        let mut symbols = vec![0; 16];
+        for (name, address, size) in functions {
+            for word in [names.len() as u32, address | 1, *size] {
+                symbols.extend(word.to_le_bytes());
+            }
+            symbols.extend([2, 0, 1, 0]);
+            names.extend(name.as_bytes());
+            names.push(0);
+        }
+        let start = functions.iter().map(|function| function.1).min().unwrap();
+        // Name, kind, flags, address, contents, linked section.
+        let sections = [
+            (".text", 1, 6, start, vec![0; 256], 0),
+            (".debug_info", 1, 0, 0, unit, 0),
+            (".debug_abbrev", 1, 0, 0, abbreviations, 0),
+            (".debug_line", 1, 0, 0, lines, 0),
+            (".symtab", 2, 0, 0, symbols, 6),
+            (".strtab", 3, 0, 0, names, 0),
+        ];
+        let mut content = Vec::new();
+        let mut headers = vec![0; 40];
+        let mut texts = vec![0];
+        let mut header = |name: usize, kind, flags, address, offset: usize, size: usize, link| {
+            let entry = if kind == 2 { 16 } else { 0 };
+            let offset = 52 + offset as u32;
+            let words = [
+                name as u32,
+                kind,
+                flags,
+                address,
+                offset,
+                size as u32,
+                link,
+                0,
+                1,
+                entry,
+            ];
+            headers.extend(words.map(u32::to_le_bytes).as_flattened());
+        };
+        for (name, kind, flags, address, data, link) in &sections {
+            header(
+                texts.len(),
+                *kind,
+                *flags,
+                *address,
+                content.len(),
+                data.len(),
+                *link,
+            );
+            texts.extend(name.as_bytes());
+            texts.push(0);
+            content.extend(data);
+        }
+        header(0, 3, 0, 0, content.len(), texts.len(), 0);
+        content.extend(texts);
+        content.resize(content.len().next_multiple_of(4), 0);
+
+        let mut file = b"\x7fELF\x01\x01\x01\0\0\0\0\0\0\0\0\0\x02\0\x28\0".to_vec();
+        for word in [1, start, 0, 52 + content.len() as u32, 0] {
+            file.extend(word.to_le_bytes());
+        }
+        for half in [52u16, 0, 0, 40, 8, 7] {
+            file.extend(half.to_le_bytes());
+        }
+        file.extend(content);
+        file.extend(headers);
+        find(&Image::parse(&file).unwrap())
+    }
+
+    /// The name, and the address and the size of each copy.
+    fn copies(bodies: &[Body]) -> Vec<(&str, Vec<(u32, u32)>)> {
+        let copies = |body: &Body| {
+            let copies = body.copies.iter();
+            copies.map(|copy| (copy.address, copy.size)).collect()
+        };
+        bodies
+            .iter()
+            .map(|body| (body.name.as_str(), copies(body)))
+            .collect()
+    }
+
+    #[test]
+    fn copies_are_functions_and_inlined_bodies() {
+        let mut information = Information::new();
+        let first = information.body("{async_fn#0}<u8>", 7);
+        let second = information.body("{async_fn#0}<u16>", 7);
+        let other = information.body("{async_fn#0}", 8);
+        let closure = information.body("{closure#0}", 9);
+        information.function(first, CODE, 40);
+        information.end();
+        information.function(0, CODE + 40, 40);
+        information.inlined(second, CODE + 44, 8, 1);
+        information.end();
+        information.inlined(other, CODE + 60, 4, 1);
+        information.end();
+        information.inlined(closure, CODE + 64, 4, 1);
+        information.end();
+        information.end();
+        let functions = [("a", CODE, 40), ("b", CODE + 40, 40)];
+        let bodies = search(&functions, information).unwrap().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0].location, "a.rs:7");
+        assert_eq!(
+            copies(&bodies),
+            [
+                ("{async_fn#0}", vec![(CODE, 40), (CODE + 44, 8)]),
+                ("{async_fn#0}", vec![(CODE + 60, 4)]),
+            ]
+        );
+        assert_eq!(bodies[0].copies[0].inlined_in, None);
+        assert_eq!(bodies[0].copies[1].inlined_in.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn functions_that_the_linker_removed_do_not_count() {
+        // The flash starts at zero, and the linker writes zero for a removed function.
+        for start in [0, CODE] {
+            let mut information = Information::new();
+            let body = information.body("{async_fn#0}", 7);
+            information.function(body, start, 40);
+            information.end();
+            information.function(body, 0, 24);
+            information.inlined(body, 0, 8, 1);
+            information.end();
+            information.end();
+            let bodies = search(&[("a", start, 40)], information).unwrap().unwrap();
+            assert_eq!(copies(&bodies), [("{async_fn#0}", vec![(start, 40)])]);
+        }
+    }
+
+    #[test]
+    fn a_body_can_start_with_an_instance_of_itself() {
+        let mut information = Information::new();
+        let body = information.body("{async_fn#0}", 7);
+        // Two entries for one address, as for folded functions, are one copy.
+        for _ in 0..2 {
+            information.function(body, CODE, 40);
+            information.inlined(body, CODE, 8, 1);
+            information.end();
+            information.end();
+        }
+        let bodies = search(&[("a", CODE, 40)], information).unwrap().unwrap();
+        assert_eq!(
+            copies(&bodies),
+            [("{async_fn#0}", vec![(CODE, 40), (CODE, 8)])]
+        );
+    }
+
+    #[test]
+    fn code_that_two_copies_share_is_not_a_copy() {
+        let mut information = Information::new();
+        let body = information.body("{async_fn#0}", 7);
+        let other = information.body("{async_fn#0}", 8);
+        information.function(0, CODE, 40);
+        for (body, address, column) in [
+            (body, CODE, 3),
+            (body, CODE + 8, 4),
+            (body, CODE + 16, 0),
+            // Without the copies, the code must not disappear.
+            (other, CODE + 24, 0),
+        ] {
+            information.inlined(body, address, 8, column);
+            information.end();
+        }
+        information.end();
+        let bodies = search(&[("a", CODE, 40)], information).unwrap().unwrap();
+        assert_eq!(
+            copies(&bodies),
+            [
+                ("{async_fn#0}", vec![(CODE, 8), (CODE + 8, 8)]),
+                ("{async_fn#0}", vec![(CODE + 24, 8)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_body_without_a_location_is_an_error() {
+        // With line tables only, two bodies have one name and no location.
+        let mut information = Information::new();
+        let body = information.body_without_location("{async_fn#0}");
+        information.body_without_location("{async_fn#0}");
+        information.function(body, CODE, 40);
+        information.end();
+        let error = search(&[("a", CODE, 40)], information).unwrap_err();
+        assert!(error.to_string().contains("debug = \"limited\""), "{error}");
+
+        // It is not important if the image does not hold the body.
+        let mut information = Information::new();
+        information.body_without_location("{async_fn#0}");
+        information.function(0, CODE, 40);
+        information.end();
+        let bodies = search(&[("a", CODE, 40)], information).unwrap().unwrap();
+        assert!(bodies.is_empty());
+    }
+
+    #[test]
+    fn missing_debug_information_is_not_an_empty_result() {
+        let symbol = "_RNvCs1cgx60FFpT8_3app4main";
+        let error = search(&[(symbol, CODE, 40)], Information::new()).unwrap_err();
+        assert!(error.to_string().contains("1 functions"), "{error}");
+        // A function that is not from the Rust compiler has no `async` body.
+        let bodies = search(&[("main", CODE, 40)], Information::new());
+        assert!(bodies.unwrap().unwrap().is_empty());
+
+        let mut information = Information::default();
+        information.entry(6, &[&[1; 8]]);
+        let error = search(&[("a", CODE, 40)], information).unwrap_err();
+        assert!(error.to_string().contains("in other files"), "{error}");
     }
 }
