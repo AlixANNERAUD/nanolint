@@ -105,6 +105,9 @@ pub enum Flow {
     Return,
     /// Nowhere: the instruction is a trap.
     Stop,
+    /// To the next instruction, but only if a debugger continues. The
+    /// compilers also use this instruction as a trap.
+    Break,
 }
 
 /// One decoded instruction.

@@ -182,6 +182,8 @@ fn normal(code: u32, address: u32) -> Instruction {
             }
             // `ecall`
             0x0000_0073 => new(Effect::None).clobber(CALL),
+            // `ebreak`
+            0x0010_0073 => new(Effect::None).flow(Flow::Break),
             _ => new(Effect::None),
         },
         _ => new(Effect::Unknown),
@@ -306,7 +308,7 @@ fn compressed(code: u32, address: u32, zcmp: bool) -> Instruction {
             (false, 0, 0) => new(Effect::Unknown),
             (false, _, 0) => new(Effect::None).flow(jump(full, 0)),
             (false, _, _) => new(add(full, second, 0)),
-            (true, 0, 0) => new(Effect::None),
+            (true, 0, 0) => new(Effect::None).flow(Flow::Break),
             (true, _, 0) => new(Effect::None)
                 .flow(Flow::CallRegister {
                     register: full,

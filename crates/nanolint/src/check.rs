@@ -26,7 +26,7 @@ pub fn check(image: &[u8], configuration: &Configuration) -> Result<Report, Erro
             "the image has no function symbols. Do not strip it before the check".into(),
         ));
     }
-    let mut walker = Walker::new(&image);
+    let mut walker = Walker::new(&image)?;
     let mut report = Report::default();
 
     if let Some(rules) = &configuration.stack {

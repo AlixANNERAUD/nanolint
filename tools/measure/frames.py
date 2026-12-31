@@ -92,18 +92,29 @@ def link(name, compiler, options, output, image):
         ".bss : { *(.bss .bss.* .sbss .sbss.* COMMON) } }"
     )
     arguments = ["-e", "sqlite3_open", "--unresolved-symbols=ignore-all", "-o", image]
-    if compiler.endswith("clang"):
+    # GNU ld refuses calls from Thumb code to symbols that do not exist.
+    if compiler.endswith("clang") or "arm" in compiler:
         command = ["ld.lld", *arguments, "-T", script, output]
     else:
         flags = [option for option in options if option.startswith("-m")]
-        # Thumb code can only call symbols with a known instruction set.
-        libraries = ["-lgcc"] if "riscv" in compiler else ["-lc", "-lgcc"]
+        libraries = ["-lgcc"]
         flat = [part for argument in arguments for part in ("-Xlinker", str(argument))]
         command = [compiler, *flags, "-nostdlib", *flat, "-T", script, output, *libraries]
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0:
         errors = [line for line in result.stderr.splitlines() if "warning" not in line]
         raise RuntimeError(f"{name}: the link failed: {errors[-3:]}")
+
+
+def without_stack(image, function):
+    """True if the instructions of the function do not name the stack pointer.
+
+    GCC reports 16 bytes with `-msave-restore` for functions that save nothing.
+    """
+    command = ["riscv64-unknown-elf-objdump", "-d", f"--disassemble={function}", image]
+    text = subprocess.run(command, capture_output=True, text=True, check=True).stdout
+    code = [line for line in text.splitlines() if "\t" in line]
+    return bool(code) and not any("sp" in line or "__riscv_save" in line for line in code)
 
 
 def compare(name, compiler, options, source, directory):
@@ -134,6 +145,8 @@ def compare(name, compiler, options, source, directory):
     stack = json.loads(result.stdout)["stack"]
 
     count = {"equal": 0, "larger": 0, "smaller": 0, "not measured": 0, "dynamic": 0}
+    if "save-restore" in name:
+        count["compiler wrong"] = 0
     details = []
     measured = {}
     for frame in stack["frames"]:
@@ -158,6 +171,8 @@ def compare(name, compiler, options, source, directory):
             details.append(f"{function}: nanolint {sizes[0]}, compiler {kind}")
         elif sizes[0] == size:
             count["equal"] += 1
+        elif sizes[0] == 0 and "save-restore" in name and without_stack(image, function):
+            count["compiler wrong"] += 1
         else:
             count["larger" if sizes[0] > size else "smaller"] += 1
             details.append(f"{function}: nanolint {sizes[0]}, compiler {size}")

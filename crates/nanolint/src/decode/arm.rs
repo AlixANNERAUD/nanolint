@@ -203,7 +203,7 @@ fn miscellaneous(code: u32, address: u32) -> Instruction {
         10 => new(Effect::None).clobber(low),
         12 => new(add(SP, SP, size)).clobber(list),
         13 => new(add(SP, SP, size)).clobber(list).flow(Flow::Return),
-        14 => new(Effect::None),
+        14 => new(Effect::None).flow(Flow::Break),
         15 if code & 15 != 0 => new(Effect::Condition {
             count: 4 - (code & 15).trailing_zeros() as u8,
         }),

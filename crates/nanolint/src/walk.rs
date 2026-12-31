@@ -126,6 +126,10 @@ pub struct Walk {
     pub indirect: BTreeSet<u32>,
     /// Bytes that the walk could not read as instructions.
     pub skipped: u32,
+    /// A path goes back to the caller, or the walk cannot exclude it.
+    returns: bool,
+    /// Targets of the direct calls and of the jumps to other functions.
+    callees: BTreeSet<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,11 +179,46 @@ impl State {
 pub struct Walker<'image, 'data> {
     image: &'image Image<'data>,
     work: u64,
+    /// Functions that never return, such as a panic handler. The code after a
+    /// call of such a function belongs to an other path.
+    endless: BTreeSet<u32>,
 }
 
 impl<'image, 'data> Walker<'image, 'data> {
-    pub fn new(image: &'image Image<'data>) -> Self {
-        Self { image, work: WORK }
+    /// Prepares the walks: finds the functions that never return.
+    pub fn new(image: &'image Image<'data>) -> Result<Self, Error> {
+        let mut walker = Self {
+            image,
+            work: WORK,
+            endless: BTreeSet::new(),
+        };
+        // A function that calls an endless function can be endless too.
+        let mut callers: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        let mut queue = Vec::new();
+        for (index, function) in image.functions.iter().enumerate() {
+            let walk = walker.walk(function, &|_, _| false)?;
+            for callee in &walk.callees {
+                callers.entry(*callee).or_default().push(index);
+            }
+            if !walk.returns {
+                queue.push(function.address);
+            }
+        }
+        while let Some(address) = queue.pop() {
+            if !walker.endless.insert(address) {
+                continue;
+            }
+            for index in callers.get(&address).into_iter().flatten() {
+                let function = &image.functions[*index];
+                if walker.endless.contains(&function.address) {
+                    continue;
+                }
+                if !walker.walk(function, &|_, _| false)?.returns {
+                    queue.push(function.address);
+                }
+            }
+        }
+        Ok(walker)
     }
 
     /// Follows one function. Keeps the references to the addresses that `filter` accepts.
@@ -194,6 +233,8 @@ impl<'image, 'data> Walker<'image, 'data> {
             references: BTreeSet::new(),
             indirect: BTreeSet::new(),
             skipped: 0,
+            returns: false,
+            callees: BTreeSet::new(),
         };
         if function.foreign {
             walk.frame = Err(Reason::Foreign);
@@ -220,10 +261,12 @@ impl<'image, 'data> Walker<'image, 'data> {
                 literals: BTreeSet::new(),
                 unknown_jump: None,
                 work: &mut self.work,
+                endless: &self.endless,
             };
             path.run()?;
             return Ok(path.finish());
         }
+        walk.returns = true;
         walk.skipped = function.size;
         Ok(walk)
     }
@@ -321,6 +364,7 @@ struct Path<'walk, 'data> {
     /// The state at the jumps to unknown addresses.
     unknown_jump: Option<(u32, State)>,
     work: &'walk mut u64,
+    endless: &'walk BTreeSet<u32>,
 }
 
 impl Path<'_, '_> {
@@ -362,12 +406,14 @@ impl Path<'_, '_> {
             let reachable = self.unknown_jump.is_some();
             let before = self.walk.frame;
             let deepest = self.deepest;
+            let returns = self.walk.returns;
             self.reach(address, &state);
             self.empty_queue()?;
             if !reachable {
                 // No path of this function goes there. Only the references count.
                 self.walk.frame = before;
                 self.deepest = deepest;
+                self.walk.returns = returns;
             }
             position = address.saturating_add(self.architecture.step());
         }
@@ -395,12 +441,27 @@ impl Path<'_, '_> {
                 address = literal.saturating_add(4);
                 continue;
             }
+            if self.is_padding(address) {
+                address = address.saturating_add(1);
+                continue;
+            }
             if !self.image.is_data(address) {
                 return Some(address);
             }
             address = address.saturating_add(self.architecture.step());
         }
         None
+    }
+
+    /// The assembler for Xtensa puts some zeros before the target of a jump.
+    /// An instruction that starts with a zero uses the return address as its
+    /// operand, which no compiler does at such a place.
+    fn is_padding(&self, address: u32) -> bool {
+        self.architecture == Architecture::Xtensa
+            && self
+                .image
+                .bytes(address)
+                .is_some_and(|bytes| bytes.first() == Some(&0))
     }
 
     fn fail(&mut self, reason: Reason) {
@@ -517,7 +578,7 @@ impl Path<'_, '_> {
             // continues in the next one.
             if !matches!(
                 instruction.flow,
-                Flow::Call(_) | Flow::CallRegister { .. } | Flow::CallUnknown
+                Flow::Call(_) | Flow::CallRegister { .. } | Flow::CallUnknown | Flow::Break
             ) && !conditional
             {
                 self.fail(Reason::Outside(next));
@@ -737,7 +798,7 @@ impl Path<'_, '_> {
         state: &mut State,
     ) -> bool {
         match instruction.flow {
-            Flow::Next => true,
+            Flow::Next | Flow::Break => true,
             Flow::Branch(target) => {
                 self.jump(address, target, state, None, None);
                 true
@@ -769,7 +830,7 @@ impl Path<'_, '_> {
             }
             Flow::Call(target) => {
                 self.refer(address, Kind::Call, target, None);
-                true
+                self.call(target)
             }
             Flow::CallRegister { register, offset } => {
                 let value = state.registers[usize::from(register)];
@@ -778,19 +839,30 @@ impl Path<'_, '_> {
                         let target =
                             code_address(self.architecture, target.wrapping_add_signed(offset));
                         self.refer(address, Kind::Call, target, Some(value));
+                        self.call(target)
                     }
                     _ => {
                         self.walk.indirect.insert(address);
+                        true
                     }
                 }
-                true
             }
             Flow::CallUnknown => {
                 self.walk.indirect.insert(address);
                 true
             }
-            Flow::Return | Flow::Stop => false,
+            Flow::Return => {
+                self.walk.returns = true;
+                false
+            }
+            Flow::Stop => false,
         }
+    }
+
+    /// Returns true if the called function can return.
+    fn call(&mut self, target: u32) -> bool {
+        self.walk.callees.insert(target);
+        !self.endless.contains(&target)
     }
 
     fn jump(
@@ -806,6 +878,8 @@ impl Path<'_, '_> {
         // that the compiler moved out, and a jump from there comes back.
         // In such a part, all jumps are part of the walk.
         if link.is_none() && self.inside(address) && !self.inside(target) {
+            let returns = self.call(target);
+            self.walk.returns |= returns;
             return;
         }
         let mut state = state.clone();
@@ -821,6 +895,7 @@ impl Path<'_, '_> {
         if state.registers[self.stack_pointer] == Value::Stack(0) {
             self.walk.indirect.insert(address);
         }
+        self.walk.returns = true;
         match &mut self.unknown_jump {
             Some((_, known)) => {
                 known.merge(state, self.stack_pointer);
@@ -841,6 +916,8 @@ impl Path<'_, '_> {
         }
         if self.walk.frame.is_ok() {
             self.walk.frame = Ok(self.deepest.unsigned_abs());
+        } else {
+            self.walk.returns = true;
         }
         self.walk
     }
