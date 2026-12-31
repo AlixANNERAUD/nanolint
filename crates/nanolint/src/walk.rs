@@ -15,9 +15,13 @@ use crate::image::{Function, Image};
 
 /// Most places in one function where paths can meet. Each one keeps a [`State`].
 const PLACES: usize = 1 << 16;
-/// Most instructions in the walks of one image. Overlapping symbols can make
-/// the work much larger than the file.
-const WORK: u64 = 1 << 28;
+/// Most instructions in the walks of one image: a constant, and a number for
+/// each byte of the file. Overlapping symbols can make the work much larger
+/// than the file. Real images need less than one instruction for each byte.
+const WORK: u64 = 1 << 20;
+const WORK_FOR_BYTE: u64 = 64;
+/// Most calls between functions that the walk remembers.
+const CALLS: usize = 1 << 24;
 /// A function changes the state at one place a small number of times only,
 /// except when the stack grows in a loop.
 const VISITS: u32 = 64;
@@ -189,14 +193,19 @@ impl<'image, 'data> Walker<'image, 'data> {
     pub fn new(image: &'image Image<'data>) -> Result<Self, Error> {
         let mut walker = Self {
             image,
-            work: WORK,
+            work: WORK + WORK_FOR_BYTE * image.length as u64,
             endless: BTreeSet::new(),
         };
+        let mut calls = 0;
         // A function that calls an endless function can be endless too.
         let mut callers: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         let mut queue = Vec::new();
         for (index, function) in image.functions.iter().enumerate() {
             let walk = walker.walk(function, &|_, _| false)?;
+            calls += walk.callees.len();
+            if calls > CALLS {
+                return Err(Error::new("the image has too many calls".into()));
+            }
             for callee in &walk.callees {
                 callers.entry(*callee).or_default().push(index);
             }
@@ -392,7 +401,7 @@ impl Path<'_, '_> {
         // that other functions jump to.
         let mut position = self.function.address;
         let end = self.function.address.saturating_add(self.function.size);
-        while let Some(address) = self.unvisited(position, end) {
+        while let Some(address) = self.unvisited(position, end)? {
             if self.unknown_jump.is_some() && !self.image.marked && self.has_data_in_code() {
                 let at = self.unknown_jump.as_ref().map_or(address, |jump| jump.0);
                 self.fail(Reason::Table(at));
@@ -426,9 +435,10 @@ impl Path<'_, '_> {
     }
 
     /// The first address that can hold an instruction that the walk did not read.
-    fn unvisited(&mut self, start: u32, end: u32) -> Option<u32> {
+    fn unvisited(&mut self, start: u32, end: u32) -> Result<Option<u32>, Error> {
         let mut address = start;
         while address < end {
+            self.spend()?;
             if let Some((from, length)) = self.visited.range(..=address).next_back() {
                 let after = from.saturating_add(u32::from(*length));
                 if after > address {
@@ -445,12 +455,19 @@ impl Path<'_, '_> {
                 address = address.saturating_add(1);
                 continue;
             }
-            if !self.image.is_data(address) {
-                return Some(address);
-            }
-            address = address.saturating_add(self.architecture.step());
+            let Some(code) = self.image.end_of_data(address) else {
+                return Ok(Some(address));
+            };
+            address = code;
         }
-        None
+        Ok(None)
+    }
+
+    fn spend(&mut self) -> Result<(), Error> {
+        *self.work = self.work.checked_sub(1).ok_or_else(|| {
+            Error::new("the image needs too much work: its symbols overlap".into())
+        })?;
+        Ok(())
     }
 
     /// The assembler for Xtensa puts some zeros before the target of a jump.
@@ -503,9 +520,7 @@ impl Path<'_, '_> {
             let mut state = state.clone();
             let mut position = address;
             loop {
-                *self.work = self.work.checked_sub(1).ok_or_else(|| {
-                    Error::new("the image needs too much work: its symbols overlap".into())
-                })?;
+                self.spend()?;
                 match self.step(position, &mut state) {
                     Some(next) if self.places.contains_key(&next) => {
                         self.reach(next, &state);

@@ -17,6 +17,8 @@ const NAME: usize = 512;
 /// Limits for a file that is made to use all the memory.
 const SECTIONS: usize = 4096;
 const SYMBOLS: usize = 1 << 21;
+/// Bytes of all the names. Many symbols can use one long text of the file.
+const NAMES: usize = 1 << 28;
 
 /// A section that is in the memory of the device.
 #[derive(Debug)]
@@ -55,6 +57,8 @@ pub struct Function<'data> {
 /// Contents of the file.
 #[derive(Debug)]
 pub struct Image<'data> {
+    /// Size of the file.
+    pub length: usize,
     pub architecture: Architecture,
     /// In order of address.
     pub sections: Vec<Section<'data>>,
@@ -172,7 +176,13 @@ impl<'data> Image<'data> {
             });
         }
 
+        let loaded: usize = sections.iter().map(|section| section.data.len()).sum();
+        if loaded > bytes.len() {
+            return Err(Error::new("the sections of the image overlap".into()));
+        }
+
         let mut image = Self {
+            length: bytes.len(),
             architecture,
             sections,
             functions: Vec::new(),
@@ -209,6 +219,7 @@ impl<'data> Image<'data> {
         let mut labels: BTreeMap<u32, (usize, &'data str)> = BTreeMap::new();
         let mut boundaries: BTreeSet<u32> = BTreeSet::new();
         let mut count = 0;
+        let mut names = 0;
         for symbol in self.file.symbols() {
             count += 1;
             if count > SYMBOLS {
@@ -217,6 +228,11 @@ impl<'data> Image<'data> {
             let (Ok(name), Ok(value)) = (symbol.name(), u32::try_from(symbol.address())) else {
                 continue;
             };
+            // A demangled name can be longer than the symbol, up to a limit.
+            names += name.len().max(NAME / 4);
+            if names > NAMES {
+                return Err(Error::new("the names of the symbols are too long".into()));
+            }
             if name == "__global_pointer$" {
                 self.global_pointer = Some(value);
                 continue;
@@ -395,6 +411,16 @@ impl<'data> Image<'data> {
                 .range(..=address)
                 .next_back()
                 .is_some_and(|(_, data)| *data)
+    }
+
+    /// If this address holds data, returns where the next code can start.
+    pub fn end_of_data(&self, address: u32) -> Option<u32> {
+        self.is_data(address).then(|| {
+            self.marks
+                .range(address.saturating_add(1)..)
+                .find(|(_, data)| !**data)
+                .map_or(u32::MAX, |(code, _)| *code)
+        })
     }
 
     /// Names an address: a function, a variable, or a section.
