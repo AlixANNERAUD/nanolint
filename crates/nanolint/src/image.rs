@@ -1,5 +1,6 @@
 //! The parts of an ELF file that the checks need.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fmt::Write;
 
@@ -50,6 +51,8 @@ pub struct Function<'data> {
     /// The symbol table says that this is a function. If not, it is a label
     /// in code that no function symbol covers.
     pub typed: bool,
+    /// The symbol table gives the size. If not, the next symbol ends the function.
+    pub sized: bool,
     /// Arm code that is not Thumb.
     pub foreign: bool,
 }
@@ -68,6 +71,9 @@ pub struct Image<'data> {
     pub functions: Vec<Function<'data>>,
     /// Data symbols by address, to name the target of a reference.
     objects: BTreeMap<u32, (u32, &'data str)>,
+    /// Readable names of the data symbols that a report used. Many references
+    /// can name one long symbol.
+    names: RefCell<BTreeMap<u32, String>>,
     /// The file marks code and data with symbols such as `$d`.
     pub marked: bool,
     /// Address of each change between code and data. `true` is data.
@@ -118,6 +124,16 @@ fn places_of(sections: &[Section<'_>]) -> Vec<(u32, Option<usize>)> {
     places
 }
 
+/// Characters that have no shape, or that change the direction of the text.
+/// They can make a name look like another name.
+fn is_invisible(character: char) -> bool {
+    matches!(
+        character,
+        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
+    )
+}
+
 /// Makes a readable name from a symbol.
 pub fn demangle(symbol: &str) -> String {
     /// Stops the formatter at the limit. A short symbol can have a very long name.
@@ -129,7 +145,7 @@ pub fn demangle(symbol: &str) -> String {
                 if self.0.len() >= NAME {
                     return Err(std::fmt::Error);
                 }
-                if character.is_control() {
+                if character.is_control() || is_invisible(character) {
                     self.0.push('\u{fffd}');
                 } else {
                     self.0.push(character);
@@ -229,6 +245,7 @@ impl<'data> Image<'data> {
             places: Vec::new(),
             functions: Vec::new(),
             objects: BTreeMap::new(),
+            names: RefCell::new(BTreeMap::new()),
             marked: false,
             marks: BTreeMap::new(),
             global_pointer: None,
@@ -342,6 +359,7 @@ impl<'data> Image<'data> {
         for (&address, &(size, position, symbol, foreign)) in &functions {
             let section = &self.sections[position];
             let available = section.size - (address - section.address);
+            let sized = size != 0;
             let size = if size == 0 {
                 // Assembly code often has no size. The next symbol ends it.
                 boundaries
@@ -359,6 +377,7 @@ impl<'data> Image<'data> {
                 size,
                 section: position,
                 typed: true,
+                sized,
                 foreign,
             });
         }
@@ -391,6 +410,7 @@ impl<'data> Image<'data> {
                 size,
                 section: position,
                 typed: false,
+                sized: false,
                 foreign: false,
             });
         }
@@ -467,15 +487,29 @@ impl<'data> Image<'data> {
         })
     }
 
+    /// The address and the symbol of the variable that contains an address.
+    fn object(&self, address: u32) -> Option<(u32, &'data str)> {
+        let (&start, &(size, symbol)) = self.objects.range(..=address).next_back()?;
+        (address - start < size.max(1)).then_some((start, symbol))
+    }
+
+    /// The name in the symbol table of the function or variable at an address.
+    pub fn symbol(&self, address: u32) -> Option<&'data str> {
+        match self.function(address) {
+            Some(function) => Some(function.symbol),
+            None => self.object(address).map(|(_, symbol)| symbol),
+        }
+    }
+
     /// Names an address: a function, a variable, or a section.
     pub fn name(&self, address: u32) -> Option<String> {
         if let Some(function) = self.function(address) {
             return Some(function.name.clone());
         }
-        if let Some((&start, &(size, name))) = self.objects.range(..=address).next_back() {
-            if address - start < size.max(1) {
-                return Some(demangle(name));
-            }
+        if let Some((start, symbol)) = self.object(address) {
+            let mut names = self.names.borrow_mut();
+            let name = names.entry(start).or_insert_with(|| demangle(symbol));
+            return Some(name.clone());
         }
         self.section(address).map(|section| section.name.clone())
     }

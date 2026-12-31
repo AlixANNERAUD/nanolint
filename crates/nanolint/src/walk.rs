@@ -15,7 +15,7 @@ use crate::image::{Function, Image};
 
 /// Most places in one function where paths can meet. Each one keeps a [`State`].
 const PLACES: usize = 1 << 16;
-/// Most instructions in the walks of one image: a constant, and a number for
+/// Most instructions in the walks of one check: a constant, and a number for
 /// each byte of the file. Overlapping symbols can make the work much larger
 /// than the file. The images that were measured need at most three for each byte.
 const WORK: u64 = 1 << 20;
@@ -161,7 +161,7 @@ struct State {
 }
 
 impl State {
-    /// Merges the state of an other path. Returns true if this state changed.
+    /// Merges the state of another path. Returns true if this state changed.
     fn merge(&mut self, other: &Self, stack_pointer: usize) -> bool {
         let before = self.clone();
         for (index, (value, other)) in self.registers.iter_mut().zip(&other.registers).enumerate() {
@@ -184,10 +184,13 @@ impl State {
 /// Follows functions of one image.
 pub struct Walker<'image, 'data> {
     image: &'image Image<'data>,
+    /// Instructions that the current check can still read.
     work: u64,
     /// Functions that never return, such as a panic handler. The code after a
-    /// call of such a function belongs to an other path.
+    /// call of such a function belongs to another path.
     endless: BTreeSet<u32>,
+    /// Functions of the GCC library that jump into a table after their call.
+    switches: BTreeSet<u32>,
 }
 
 impl<'image, 'data> Walker<'image, 'data> {
@@ -195,9 +198,16 @@ impl<'image, 'data> Walker<'image, 'data> {
     pub fn new(image: &'image Image<'data>) -> Result<Self, Error> {
         let mut walker = Self {
             image,
-            work: WORK + WORK_FOR_BYTE * image.length as u64,
+            work: 0,
             endless: BTreeSet::new(),
+            switches: image
+                .functions
+                .iter()
+                .filter(|function| function.symbol.starts_with("__gnu_thumb1_case_"))
+                .map(|function| function.address)
+                .collect(),
         };
+        walker.start_check();
         let mut calls = 0;
         // A function that calls an endless function can be endless too.
         let mut callers: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
@@ -230,6 +240,12 @@ impl<'image, 'data> Walker<'image, 'data> {
             }
         }
         Ok(walker)
+    }
+
+    /// Gives the next check its own work limit. The number of checks comes from
+    /// the configuration, which is trusted.
+    pub fn start_check(&mut self) {
+        self.work = WORK + WORK_FOR_BYTE * self.image.length as u64;
     }
 
     /// Follows one function. Keeps the references to the addresses that `filter` accepts.
@@ -273,6 +289,7 @@ impl<'image, 'data> Walker<'image, 'data> {
                 unknown_jump: None,
                 work: &mut self.work,
                 endless: &self.endless,
+                switches: &self.switches,
             };
             path.run()?;
             return Ok(path.finish());
@@ -282,14 +299,18 @@ impl<'image, 'data> Walker<'image, 'data> {
         Ok(walk)
     }
 
-    /// If the function at `address` only jumps to an other function, as the
+    /// If the function at `address` only jumps to another function, as the
     /// veneers of the linkers do, returns the address of that function.
     pub fn veneer(&self, address: u32) -> Option<(&'image Function<'data>, u32)> {
         let function = self.image.function(address)?;
-        let known = ["LongThunk_", "ShortThunk_", "_veneer"];
-        if function.address != address || !known.iter().any(|name| function.symbol.contains(name)) {
+        // `__name_veneer` from GNU ld, `__Thumbv7ABSLongThunk_name` from LLD.
+        let linker = function.symbol.strip_prefix("__").is_some_and(|name| {
+            name.ends_with("_veneer") || name.contains("LongThunk_") || name.contains("ShortThunk_")
+        });
+        if function.address != address || !linker {
             return None;
         }
+        let stack_pointer = self.image.architecture.stack_pointer();
         // The register that receives the address, if it is in a register.
         let mut registers = [None; REGISTERS];
         let mut literal = None;
@@ -331,6 +352,9 @@ impl<'image, 'data> Walker<'image, 'data> {
                     registers[usize::from(register)] =
                         registers[usize::from(source)].map(|base| base.wrapping_add_signed(value));
                 }
+                Effect::Access { base, .. } if usize::from(base) == stack_pointer => {}
+                // A veneer uses no other memory.
+                Effect::Access { .. } | Effect::Read { .. } => return None,
                 _ => {}
             }
             match instruction.flow {
@@ -344,7 +368,7 @@ impl<'image, 'data> Walker<'image, 'data> {
                 }
                 // Armv6-M has no jump with a long distance that keeps all the
                 // registers. LLD writes the address to the stack and "returns" to it.
-                Flow::Return => {
+                Flow::Return if function.symbol.contains("Thunk_") => {
                     return Some((function, code_address(self.image.architecture, literal?)));
                 }
                 _ => return None,
@@ -379,12 +403,13 @@ struct Path<'walk, 'data> {
     visited: BTreeMap<u32, u8>,
     /// Addresses that the code made, by instruction.
     made: BTreeMap<u32, u32>,
-    /// Instructions in `made` whose address an other reference explains.
+    /// Instructions in `made` whose address another reference explains.
     used: BTreeSet<u32>,
     /// The state at the jumps to unknown addresses.
     unknown_jump: Option<(u32, State)>,
     work: &'walk mut u64,
     endless: &'walk BTreeSet<u32>,
+    switches: &'walk BTreeSet<u32>,
 }
 
 impl Path<'_, '_> {
@@ -412,30 +437,70 @@ impl Path<'_, '_> {
         // that other functions jump to.
         let mut position = self.function.address;
         let end = self.function.address.saturating_add(self.function.size);
+        // The addresses that can be the target of the unknown jump.
+        let mut targets = Vec::new();
         while let Some(address) = self.unvisited(position, end)? {
-            if self.unknown_jump.is_some() && !self.image.marked && self.has_data_in_code() {
-                let at = self.unknown_jump.as_ref().map_or(address, |jump| jump.0);
-                self.fail(Reason::Table(at));
-                self.walk.skipped = self.walk.skipped.saturating_add(end - address);
-                break;
-            }
-            let state = self
-                .unknown_jump
-                .as_ref()
-                .map_or_else(|| entry.clone(), |jump| jump.1.clone());
-            let reachable = self.unknown_jump.is_some();
-            let before = self.walk.frame;
-            let deepest = self.deepest;
-            let returns = self.walk.returns;
-            self.reach(address, &state);
-            self.empty_queue()?;
-            if !reachable {
+            let Some((at, state)) = self.unknown_jump.clone() else {
                 // No path of this function goes there. Only the references count.
+                let before = self.walk.frame;
+                let deepest = self.deepest;
+                let returns = self.walk.returns;
+                self.reach(address, &entry);
+                self.empty_queue()?;
                 self.walk.frame = before;
                 self.deepest = deepest;
                 self.walk.returns = returns;
+                self.unknown_jump = None;
+                position = address.saturating_add(self.architecture.step());
+                continue;
+            };
+            if !self.image.marked && self.has_data_in_code() {
+                self.fail(Reason::Table(at));
+                break;
             }
+            targets.push(address);
+            self.reach(address, &state);
+            self.empty_queue()?;
             position = address.saturating_add(self.architecture.step());
+            // This code can have an unknown jump too, with a deeper stack. Its
+            // targets can be before it.
+            if self
+                .unknown_jump
+                .as_ref()
+                .is_some_and(|jump| jump.1 != state)
+            {
+                position = self.function.address;
+                self.follow_again(&targets)?;
+            }
+        }
+        self.count_skipped(end)
+    }
+
+    /// Applies the state of the unknown jumps to the targets until nothing changes.
+    fn follow_again(&mut self, targets: &[u32]) -> Result<(), Error> {
+        while let Some((_, state)) = self.unknown_jump.clone() {
+            for target in targets {
+                self.reach(*target, &state);
+            }
+            self.empty_queue()?;
+            if self
+                .unknown_jump
+                .as_ref()
+                .is_some_and(|jump| jump.1 == state)
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts the code that the walk did not read.
+    fn count_skipped(&mut self, end: u32) -> Result<(), Error> {
+        let mut position = self.function.address;
+        while let Some(address) = self.unvisited(position, end)? {
+            let step = self.architecture.step().min(end - address);
+            self.walk.skipped = self.walk.skipped.saturating_add(step);
+            position = address.saturating_add(step);
         }
         Ok(())
     }
@@ -600,13 +665,16 @@ impl Path<'_, '_> {
             return None;
         }
         if !self.inside(next) && self.inside(address) {
-            // A call that does not return ends the function, or the code
-            // continues in the next one.
-            if !matches!(
+            // The compiler ends a function with a call only if the call does
+            // not return, but assembly code can continue in the next function.
+            // The callers of this function must expect that it returns.
+            let ends = matches!(
                 instruction.flow,
-                Flow::Call(_) | Flow::CallRegister { .. } | Flow::CallUnknown | Flow::Break
-            ) && !conditional
-            {
+                Flow::Call(_) | Flow::CallRegister { .. } | Flow::CallUnknown
+            );
+            self.walk.returns |= ends;
+            // Without a size in the symbol table, the end is only a guess.
+            if !(ends && self.function.sized || instruction.flow == Flow::Break) {
                 self.fail(Reason::Outside(next));
             }
             return None;
@@ -856,6 +924,11 @@ impl Path<'_, '_> {
             }
             Flow::Call(target) => {
                 self.refer(address, Kind::Call, target, None);
+                if self.switches.contains(&target) {
+                    self.walk.callees.insert(target);
+                    self.keep_jump(address, state);
+                    return false;
+                }
                 self.call(target)
             }
             Flow::CallRegister { register, offset } => {
@@ -917,11 +990,16 @@ impl Path<'_, '_> {
 
     fn jump_unknown(&mut self, address: u32, state: &State) {
         // With a frame on the stack, the target is in this function. Without
-        // one, it can be an other function.
+        // one, it can be another function.
         if state.registers[self.stack_pointer] == Value::Stack(0) {
             self.walk.indirect.insert(address);
         }
         self.walk.returns = true;
+        self.keep_jump(address, state);
+    }
+
+    /// Keeps the state of a jump to an unknown place in this function.
+    fn keep_jump(&mut self, address: u32, state: &State) {
         match &mut self.unknown_jump {
             Some((_, known)) => {
                 known.merge(state, self.stack_pointer);
@@ -932,7 +1010,8 @@ impl Path<'_, '_> {
 
     fn finish(mut self) -> Walk {
         for (at, target) in &self.made {
-            if !self.used.contains(at) {
+            // The filter was wider for the first part of an address.
+            if !self.used.contains(at) && (self.filter)(*target, *target) {
                 self.walk.references.insert(Reference {
                     at: *at,
                     kind: Kind::Address,
