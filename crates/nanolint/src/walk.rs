@@ -17,9 +17,9 @@ use crate::image::{Function, Image};
 const PLACES: usize = 1 << 16;
 /// Most instructions in the walks of one image: a constant, and a number for
 /// each byte of the file. Overlapping symbols can make the work much larger
-/// than the file. Real images need less than one instruction for each byte.
+/// than the file. The images that were measured need at most three for each byte.
 const WORK: u64 = 1 << 20;
-const WORK_FOR_BYTE: u64 = 64;
+const WORK_FOR_BYTE: u64 = 32;
 /// Most calls between functions that the walk remembers.
 const CALLS: usize = 1 << 24;
 /// A function changes the state at one place a small number of times only,
