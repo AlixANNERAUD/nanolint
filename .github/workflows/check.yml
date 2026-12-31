@@ -115,7 +115,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [image, decode, configuration]
+        include:
+          - target: image
+            seeds: fuzz/seeds/image crates/nanolint/tests/fixtures
+          - target: decode
+            seeds: fuzz/seeds/decode
+          - target: configuration
+            seeds: fuzz/seeds/configuration crates/nanolint/tests/configurations
     env:
       MISE_ENV: fuzz
       # The released cargo-fuzz is a musl program. Name the target, so that it
@@ -138,7 +144,7 @@ jobs:
       - name: Fuzz
         run: |
           mkdir -p "fuzz/corpus/${{ matrix.target }}"
-          cargo fuzz run --target "$TARGET" ${{ matrix.target }} "fuzz/corpus/${{ matrix.target }}" "fuzz/seeds/${{ matrix.target }}" -- -max_total_time=60 -rss_limit_mb=1024
+          cargo fuzz run --target "$TARGET" ${{ matrix.target }} "fuzz/corpus/${{ matrix.target }}" ${{ matrix.seeds }} -- -max_total_time=60 -rss_limit_mb=1024
 
   package:
     runs-on: ubuntu-latest
