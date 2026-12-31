@@ -330,7 +330,7 @@ fn forbidden<'image, 'data>(
     }
     result
         .references
-        .sort_by(|left, right| (left.at, left.target).cmp(&(right.at, right.target)));
+        .sort_by_key(|reference| (reference.at, reference.target));
     result.indirect.sort_unstable();
     result.indirect.dedup();
     unused.extend(exceptions.unused().map(|exception| Exception {
