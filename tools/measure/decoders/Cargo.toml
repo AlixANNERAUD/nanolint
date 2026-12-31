@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "nanolint-decoders"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Prints what the decoders of nanolint return, for `compare.py`.
+
+[dependencies]
+nanolint = { path = "../../../crates/nanolint" }
+
+[lints.rust]
+unsafe_code = "forbid"
