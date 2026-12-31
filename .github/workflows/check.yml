@@ -1,0 +1,171 @@
+name: Check
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: jdx/mise-action@v5
+
+      - uses: jdx/mr-boxington-action@v1
+        with:
+          cache-key-suffix: lint
+
+      - name: Format
+        run: |
+          cargo fmt --all -- --check
+          for directory in fuzz tools/fixtures tools/measure/decoders; do
+            cargo fmt --manifest-path "$directory/Cargo.toml" -- --check
+          done
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Documentation
+        run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: jdx/mise-action@v5
+
+      - uses: jdx/mr-boxington-action@v1
+        with:
+          cache-key-suffix: test
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Test optimized
+        run: cargo test --workspace --release
+
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: jdx/mise-action@v5
+
+      - uses: jdx/mr-boxington-action@v1
+        with:
+          cache-key-suffix: ${{ matrix.os }}
+
+      - name: Test
+        run: cargo test --workspace
+
+  msrv:
+    runs-on: ubuntu-latest
+    env:
+      MISE_ENV: msrv
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: jdx/mise-action@v5
+
+      - uses: jdx/mr-boxington-action@v1
+        with:
+          cache-key-suffix: msrv
+
+      - name: Test
+        run: cargo test --workspace
+
+  fixtures:
+    runs-on: ubuntu-latest
+    env:
+      NANOLINT_FIXTURES: ${{ github.workspace }}/target/fixtures
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: jdx/mise-action@v5
+
+      - uses: jdx/mr-boxington-action@v1
+        with:
+          cache-key-suffix: fixtures
+
+      - name: Build the Fixtures with the latest Compiler
+        run: python3 tools/fixtures/build.py --output "$NANOLINT_FIXTURES" thumbv6m thumbv7em riscv32imac
+
+      - name: Test on these Fixtures
+        run: cargo test --workspace
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [image, decode, configuration]
+    env:
+      MISE_ENV: fuzz
+      # The released cargo-fuzz is a musl program. Name the target, so that it
+      # does not select musl, which has no address sanitizer.
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: jdx/mise-action@v5
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build
+        run: cargo fuzz build --target "$TARGET" ${{ matrix.target }}
+
+      - name: Fuzz
+        run: |
+          mkdir -p "fuzz/corpus/${{ matrix.target }}"
+          cargo fuzz run --target "$TARGET" ${{ matrix.target }} "fuzz/corpus/${{ matrix.target }}" "fuzz/seeds/${{ matrix.target }}" -- -max_total_time=60 -rss_limit_mb=1024
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: jdx/mise-action@v5
+
+      - uses: jdx/mr-boxington-action@v1
+        with:
+          cache-key-suffix: package
+
+      - name: Package
+        run: cargo package --workspace
+
+  ci:
+    needs: [lint, test, desktop, msrv, fixtures, fuzz, package]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every needed Job to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | python3 -c "
+          import json, sys
+          results = {name: job['result'] for name, job in json.load(sys.stdin).items()}
+          print(results)
+          sys.exit(any(result != 'success' for result in results.values()))
+          "
