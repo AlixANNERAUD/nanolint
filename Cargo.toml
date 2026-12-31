@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["fuzz", "tools"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+authors = ["Alix ANNERAUD <alix@anneraud.fr>"]
+repository = "https://github.com/AlixANNERAUD/nanolint"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
