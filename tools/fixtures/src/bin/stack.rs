@@ -3,6 +3,7 @@
 //! `dynamic` allocates a size that only the caller knows, thus no tool can
 //! give its frame.
 #![no_std]
+#![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 #![no_main]
 
 use core::hint::black_box;
@@ -15,7 +16,9 @@ fn deep() -> u32 {
     for word in &mut buffer {
         *word = input();
     }
-    black_box(&mut buffer).iter().fold(0, |sum, word| sum ^ word)
+    black_box(&mut buffer)
+        .iter()
+        .fold(0, |sum, word| sum ^ word)
 }
 
 #[no_mangle]
@@ -25,7 +28,9 @@ fn shallow() -> u32 {
     for word in &mut buffer {
         *word = input();
     }
-    black_box(&mut buffer).iter().fold(0, |sum, word| sum ^ word)
+    black_box(&mut buffer)
+        .iter()
+        .fold(0, |sum, word| sum ^ word)
 }
 
 #[cfg(target_arch = "arm")]

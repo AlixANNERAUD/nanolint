@@ -9,9 +9,7 @@ use core::hint::black_box;
 use nanolint_fixtures::{input, output};
 
 #[no_mangle]
-static TABLE: [u32; 16] = [
-    3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3,
-];
+static TABLE: [u32; 16] = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3];
 
 #[no_mangle]
 #[inline(never)]
