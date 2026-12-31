@@ -15,7 +15,7 @@ use gimli::{
 use object::{Object, ObjectSection};
 
 use crate::Error;
-use crate::image::{Function, Image, demangle};
+use crate::image::{Image, demangle};
 
 type Slice<'data> = EndianSlice<'data, LittleEndian>;
 
@@ -278,21 +278,26 @@ impl<'image> Search<'image, '_> {
 
     /// An image without `async` code and an image without the necessary debug
     /// information look the same. This function finds the difference.
+    ///
+    /// The compiler gives no debug information to naked functions and to some
+    /// functions of its own. Thus one missing function is not an error, except
+    /// if its name has a closure, as the name of each `async` body has.
     fn explain_nothing(&self) -> Result<(), Error> {
-        let missing = |function: &&Function<'_>| {
-            function.typed
-                && is_rust(function.symbol)
-                && !self.described.contains(&function.address)
+        let functions = || {
+            let functions = self.image.functions.iter();
+            functions.filter(|function| function.typed && is_rust(function.symbol))
         };
-        let mut functions = self.image.functions.iter().filter(missing);
-        let Some(first) = functions.next() else {
+        let missing = || functions().filter(|function| !self.described.contains(&function.address));
+        let closure = missing().find(|function| function.name.contains("{closure"));
+        let count = missing().count();
+        let most = count > functions().count() / 2;
+        let Some(example) = closure.or(missing().next().filter(|_| most)) else {
             return Ok(());
         };
         Err(Error::new(format!(
-            "found no async body, but {} functions have no debug information, for example {}. \
+            "found no async body, but functions without debug information: {count}, for example {}. \
              Set `debug = true` in the Cargo profile",
-            functions.count() + 1,
-            first.name
+            example.name
         )))
     }
 
@@ -1127,10 +1132,20 @@ mod tests {
     fn missing_debug_information_is_not_an_empty_result() {
         let symbol = "_RNvCs1cgx60FFpT8_3app4main";
         let error = search(&[(symbol, CODE, 40)], Information::new()).unwrap_err();
-        assert!(error.to_string().contains("1 functions"), "{error}");
+        assert!(error.to_string().contains("information: 1,"), "{error}");
         // A function that is not from the Rust compiler has no `async` body.
         let bodies = search(&[("main", CODE, 40)], Information::new());
         assert!(bodies.unwrap().unwrap().is_empty());
+
+        // One of two functions can be a naked function, but not a closure.
+        let known = ("_RNvCs1cgx60FFpT8_3app5other", CODE + 40, 40);
+        for (symbol, correct) in [(symbol, true), ("_RNCNvCs1cgx60FFpT8_3app4main0B3_", false)] {
+            let mut information = Information::new();
+            information.function(0, CODE + 40, 40);
+            information.end();
+            let bodies = search(&[(symbol, CODE, 40), known], information);
+            assert_eq!(bodies.is_ok(), correct, "{symbol}");
+        }
 
         let mut information = Information::default();
         information.entry(6, &[&[1; 8]]);
