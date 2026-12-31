@@ -1,0 +1,29 @@
+[package]
+name = "nanolint"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Read a linked ELF firmware and fail CI when it breaks a rule: stack frames, copied async code, forbidden references."
+documentation = "https://docs.rs/nanolint"
+readme = "README.md"
+keywords = ["embedded", "firmware", "elf", "linter", "stack"]
+categories = ["development-tools", "embedded", "command-line-utilities"]
+exclude = ["tests"]
+
+[dependencies]
+gimli = { version = "0.32.3", default-features = false, features = ["read", "std"] }
+lexopt = "0.3"
+object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
+rustc-demangle = "0.1.28"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[lints]
+workspace = true
