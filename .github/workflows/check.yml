@@ -60,6 +60,11 @@ jobs:
       - name: Test optimized
         run: cargo test --workspace --release
 
+      - name: Check Hostile Files
+        run: |
+          cargo build --release
+          python3 fuzz/hostile.py target/hostile
+
   desktop:
     strategy:
       fail-fast: false
