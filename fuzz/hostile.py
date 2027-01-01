@@ -115,6 +115,14 @@ def branches():
     return elf([text(data + RETURN)], functions(1, lambda _: CODE, lambda _: len(data) + 2), b"\0a\0")
 
 
+def unknown_jumps():
+    """Each jump to an unknown place has a deeper stack than the one before."""
+    data = b"\x10\xb5\x9f\x46" + b"\x10\xb4\x9f\x46" * SIZE
+    symbols = functions(1, lambda _: CODE, lambda _: len(data))
+    mark = struct.pack("<IIIBBH", 3, CODE, 0, 0, 0, 1)
+    return elf([text(data)], symbols + mark, b"\0a\0$t\0")
+
+
 def many_sections():
     """Many small sections start between the start of the code and each instruction."""
     data = b"\x00\xbf" * (SIZE // 2 - 1) + RETURN
@@ -311,7 +319,9 @@ CASES = {
         overlapping_functions, overlapping_data, branches, many_sections, shared_sections,
         long_symbol, unfinished_names, many_names, references,
     ],
-    "stack": [overlapping_functions, overlapping_data, branches, many_names, long_symbol],
+    "stack": [
+        overlapping_functions, overlapping_data, branches, unknown_jumps, many_names, long_symbol,
+    ],
     "async": [
         shared_abbreviations, shared_unit_name, shared_files, empty_attributes, few_empty_attributes,
         shared_symbol, shared_text, shared_path, deep_tree, shared_ranges, inlined_copies,

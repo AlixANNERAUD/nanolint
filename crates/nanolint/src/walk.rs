@@ -439,6 +439,7 @@ impl Path<'_, '_> {
         let end = self.function.address.saturating_add(self.function.size);
         // The addresses that can be the target of the unknown jump.
         let mut targets = Vec::new();
+        let mut rounds = 0;
         while let Some(address) = self.unvisited(position, end)? {
             let Some((at, state)) = self.unknown_jump.clone() else {
                 // No path of this function goes there. Only the references count.
@@ -469,17 +470,23 @@ impl Path<'_, '_> {
                 .as_ref()
                 .is_some_and(|jump| jump.1 != state)
             {
-                position = self.function.address;
-                self.follow_again(&targets)?;
+                self.follow_again(&targets, &mut rounds)?;
             }
         }
         self.count_skipped(end)
     }
 
     /// Applies the state of the unknown jumps to the targets until nothing changes.
-    fn follow_again(&mut self, targets: &[u32]) -> Result<(), Error> {
-        while let Some((_, state)) = self.unknown_jump.clone() {
+    /// If it changes too many times in one function, the stack grows in a loop.
+    fn follow_again(&mut self, targets: &[u32], rounds: &mut u32) -> Result<(), Error> {
+        while let Some((at, state)) = self.unknown_jump.clone() {
+            *rounds += 1;
+            if *rounds > VISITS {
+                self.fail(Reason::Loop(at));
+                break;
+            }
             for target in targets {
+                self.spend()?;
                 self.reach(*target, &state);
             }
             self.empty_queue()?;
@@ -541,7 +548,10 @@ impl Path<'_, '_> {
 
     fn spend(&mut self) -> Result<(), Error> {
         *self.work = self.work.checked_sub(1).ok_or_else(|| {
-            Error::new("the image needs too much work: its symbols overlap".into())
+            Error::new(
+                "the code needs too much work: its symbols overlap, or it has too many branches"
+                    .into(),
+            )
         })?;
         Ok(())
     }
@@ -1168,6 +1178,28 @@ mod tests {
     }
 
     #[test]
+    fn code_that_no_path_reaches_does_not_change_the_frame() {
+        let code = [
+            0x4770, // bx lr
+            0xb0e4, 0x469f, // sub sp, #400; mov pc, r3
+            0xb410, 0xbc10, 0x4770, // push {r4}; pop {r4}; bx lr
+        ];
+        let symbols = [function("f", 0, 12), ("$t", CODE, 0, LABEL, 0)];
+        assert_eq!(frame(&arm(&code, &symbols, STACK), "f"), Ok(0));
+    }
+
+    #[test]
+    fn many_unknown_jumps_do_not_need_much_work() {
+        let mut code = vec![0xb510, 0x469f]; // push {r4, lr}; mov pc, r3
+        code.extend([0xb410, 0x469f].repeat(1000)); // push {r4}; mov pc, r3
+        let size = 2 * code.len() as u32;
+        let symbols = [function("f", 0, size), ("$t", CODE, 0, LABEL, 0)];
+        let sections = [loaded(".text", CODE, thumb(&code), true)];
+        let report = image(40, &sections, &symbols, STACK);
+        assert!(frame(&report, "f").unwrap_err().contains("in a loop"));
+    }
+
+    #[test]
     fn each_reason_has_a_text() {
         let cases: [(&[u16], &str); 5] = [
             (&[0xebad, 0x0d00, 0x4770], "gets an unknown value"), // sub.w sp, sp, r0
@@ -1219,6 +1251,29 @@ mod tests {
             0x4801, 0x6800, 0x4801, 0x4770, // ldr r0, =OTHER; ldr r0, [r0]; ldr r0, =TABLE
             0x1010, 0x0800, 0x1000, 0x0800,
         ];
+        // Without the access to OTHER, only the name can show the difference.
+        let jump = [
+            0xb510, 0xf000, 0xf801, 0xbd10, // caller: bl get
+            0x4b00, 0x4718, // ldr r3, =TABLE; bx r3
+            0x1000, 0x0800,
+        ];
+        for (name, blamed) in [
+            ("get_veneer_base", "get_veneer_base"),
+            ("LongThunk_get", "LongThunk_get"),
+            ("__get_veneer", "caller"),
+            ("__Thumbv7ABSLongThunk_get", "caller"),
+        ] {
+            let symbols = [
+                function("caller", 0, 8),
+                function(name, 8, 8),
+                ("TABLE", DATA, 16, OBJECT, 1),
+            ];
+            let report = arm(&jump, &symbols, FLASH);
+            let references = &report.forbidden[0].references;
+            assert_eq!(references.len(), 1, "{name}");
+            assert_eq!(references[0].function, blamed);
+        }
+
         for name in ["get_veneer_base", "__get_veneer", "__LongThunk_get"] {
             let symbols = [
                 function("caller", 0, 8),
