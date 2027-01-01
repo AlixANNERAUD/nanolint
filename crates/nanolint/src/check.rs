@@ -80,21 +80,24 @@ impl<'rules, Rule> Exceptions<'rules, Rule> {
     }
 }
 
-/// The limit for one size, and the exception that gives it. An exception is
-/// necessary if the size is above the usual limit, or if its own limit is lower.
+/// The limit for one size, and the exception that gives it. Only the first
+/// exception that matches applies. It is necessary if the size is above the usual
+/// limit, or if its own limit is lower.
 fn limit<'rules>(
     exceptions: &mut Exceptions<'rules, StackException>,
     usual: u32,
     size: u32,
     matches: impl Fn(&StackException) -> bool,
 ) -> (Option<u32>, Option<&'rules StackException>) {
-    let exception = exceptions.find(|rule| {
-        (size > usual || rule.limit.is_some_and(|limit| limit < usual)) && matches(rule)
-    });
-    match exception {
-        Some(exception) => (exception.limit, Some(exception)),
-        None => (Some(usual), None),
+    let Some(position) = exceptions.rules.iter().position(matches) else {
+        return (Some(usual), None);
+    };
+    let exception = &exceptions.rules[position];
+    if size <= usual && exception.limit.is_none_or(|limit| limit >= usual) {
+        return (Some(usual), None);
     }
+    exceptions.used[position] = true;
+    (exception.limit, Some(exception))
 }
 
 fn is_function(rule: &StackException, name: &str, symbol: &str) -> bool {

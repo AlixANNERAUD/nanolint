@@ -1299,6 +1299,12 @@ mod tests {
         assert!(!report.passed() && report.unused.is_empty());
         let report = arm(&code, &symbols, &rules(8));
         assert!(report.passed() && report.unused.is_empty());
+        // The first exception that matches applies, for each size.
+        let all = format!(
+            "{STACK}\n[[stack.exception]]\nfunction = \"*\"\nreason = \"test\"\n{}",
+            rules(4).replace(STACK, "")
+        );
+        assert!(arm(&code, &symbols, &all).passed());
         // A higher limit is not necessary for this frame.
         assert_eq!(arm(&code, &symbols, &rules(2000)).unused.len(), 1);
     }
