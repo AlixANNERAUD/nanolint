@@ -100,7 +100,7 @@ In GitHub Actions:
 
 Each fault is an error, each exception that is not necessary is a warning, and what the tool could not check is a notice. GitHub shows at most 10 of each for one step. The exit code does not depend on this.
 
-The JSON report has these fields. Addresses and sizes are numbers. A field that does not apply is `null`. The number `schema` changes when a program that reads the report must change.
+The JSON report has these fields. Addresses and sizes are numbers. A field that does not apply is `null`, and `forbidden` without a rule is an empty list. The number `schema` changes when a program that reads the report must change.
 
 | Field | Contents |
 | --- | --- |
@@ -112,7 +112,7 @@ The JSON report has these fields. Addresses and sizes are numbers. A field that 
 | `async.copied[]` | `function`, `location`, `extra`, `limit`, `broken`, `reason`, and `copies[]` with `address`, `size`, `inlined_in`, `instance`. |
 | `forbidden[]` | `name`, `functions` (number), `indirect` (addresses), `not_read` (bytes of code that the tool did not read), `references`. |
 | `forbidden[].references[]` | `function`, `at`, `kind` (`call`, `jump`, `read`, `write` or `address`), `target`, `name`, `through` (veneer), `reason`. |
-| `unused_exceptions[]` | `check`, `function`, `target`, `reason`. |
+| `unused_exceptions[]` | `check` (`stack`, `async`, or the name of the rule), `function`, `target`, `reason`. |
 
 `reason` is the reason of the exception that applies. A reference without a reason is a fault.
 
@@ -149,12 +149,14 @@ Ranges of the external flash for some chips. The technical reference manual of t
 
 - Indirect calls: the tool cannot follow a function pointer or a trait object. It counts them for each rule, and lists their addresses with `--all`.
 - Data: pointers in tables are not references. A table in RAM can point to a function in the flash.
+- With `debug = false`, a body that the compiler inlined in a `#[no_mangle]` function leaves no trace. The tool cannot see the difference from a C function.
+- Code in the middle of a function that only another function jumps to, as some assembly code does, is not in a frame. The references in it are checked.
 - Only the code in `from` is checked. If it calls code that is not in `from` and not in `to`, the tool does not look there.
 - An immediate number that one instruction makes, such as `mov.w r0, #0x08000000`, is a reference only if the code uses it as an address.
 - Assembly code: a function without a type in the symbol table is listed as a label. A function without a size ends at the next symbol. The report counts the bytes that no symbol covers, but only in sections that the file marks as code.
 - The image must have its symbol table. The check of `async` bodies also needs debug information: set `debug = true` or `debug = "limited"` in the Cargo profile. The value `"line-tables-only"` is not sufficient. The debug information stays in the ELF file and does not use flash. This check works only for Rust.
 - The debug information must not be compressed.
-- Rust functions without debug information can hold `async` bodies that the tool does not see. The report counts them, and `not-checked-limit` makes them a fault. If it finds no body at all and a complete crate has no debug information, the tool stops with an error.
+- Rust functions without debug information can hold `async` bodies that the tool does not see. The report counts them, and `not-checked-limit` makes them a fault. Without this limit, the tool stops with an error if it finds no body and one of these is true: the function without debug information is a closure, its complete crate has none, or more than half of the Rust functions have none.
 - The tool does not add the frames of a call chain. For this, see [`cargo-call-stack`](https://github.com/japaric/cargo-call-stack).
 - Arm A32 and A64, 64-bit RISC-V and big-endian images are not supported.
 - RISC-V vendor extensions are unknown instructions.
