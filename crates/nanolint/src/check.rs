@@ -34,13 +34,14 @@ pub fn check(image: &[u8], configuration: &Configuration) -> Result<Report, Erro
         report.stack = Some(stack(&image, &mut walker, rules, &mut report.unused)?);
     }
     if let Some(rules) = &configuration.r#async {
-        let found = asynchronous::find(&image)?.ok_or_else(|| {
-            Error::new(
-                "the image has no debug information, and the check of async bodies needs it. \
+        let found =
+            asynchronous::find(&image, rules.not_checked_limit.is_some())?.ok_or_else(|| {
+                Error::new(
+                    "the image has no debug information, and the check of async bodies needs it. \
                  Set `debug = true` in the Cargo profile"
-                    .into(),
-            )
-        })?;
+                        .into(),
+                )
+            })?;
         report.asynchronous = Some(copies(found, rules, &mut report.unused));
     }
     for rule in &configuration.forbidden {

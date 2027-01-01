@@ -124,14 +124,16 @@ fn places_of(sections: &[Section<'_>]) -> Vec<(u32, Option<usize>)> {
     places
 }
 
-/// Characters that have no shape, or that change the direction of the text.
-/// They can make a name look like another name.
-fn is_invisible(character: char) -> bool {
-    matches!(
-        character,
-        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
-    )
+/// Characters that could change the format of the report, that have no shape, or
+/// that change the direction of the text. They can make a name look like another
+/// name.
+pub fn is_unsafe(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
+        )
 }
 
 /// Makes a readable name from a symbol.
@@ -145,7 +147,7 @@ pub fn demangle(symbol: &str) -> String {
                 if self.0.len() >= NAME {
                     return Err(std::fmt::Error);
                 }
-                if character.is_control() || is_invisible(character) {
+                if is_unsafe(character) {
                     self.0.push('\u{fffd}');
                 } else {
                     self.0.push(character);

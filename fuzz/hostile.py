@@ -232,8 +232,9 @@ def shared_abbreviations():
 
 def shared_unit_name():
     """All the units have one long name and one long directory."""
-    root = abbreviation(1, 0x11, 0, (NAME, STRP), (0x1B, STRP))
-    information = unit(b"\1" + bytes(8)) * 60000
+    # The file repeats the attribute, and the last name is the long one.
+    root = abbreviation(1, 0x11, 0, (NAME, 8), (NAME, STRP), (0x1B, STRP))
+    information = unit(b"\1" + bytes(9)) * 60000
     return debug(information, root + b"\0", b"a" * 4 * SIZE + b"\0")
 
 

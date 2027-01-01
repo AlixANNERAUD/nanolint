@@ -15,7 +15,7 @@ use gimli::{
 use object::{Object, ObjectSection};
 
 use crate::Error;
-use crate::image::{Function, Image, demangle};
+use crate::image::{Function, Image, demangle, is_unsafe};
 
 type Slice<'data> = EndianSlice<'data, LittleEndian>;
 
@@ -128,7 +128,15 @@ fn is_closure(function: &Function<'_>) -> bool {
 }
 
 /// Finds all the bodies. Returns `None` if the image has no debug information.
-pub fn find(image: &Image<'_>) -> Result<Option<Found>, Error> {
+///
+/// With `limited`, the caller has a limit for the functions without debug
+/// information. Without it, this function stops if it finds no body and too
+/// many of these functions.
+pub fn find(image: &Image<'_>, limited: bool) -> Result<Option<Found>, Error> {
+    find_with(image, limited, WORK)
+}
+
+fn find_with(image: &Image<'_>, limited: bool, work: u64) -> Result<Option<Found>, Error> {
     let load = |id: gimli::SectionId| -> Result<Slice<'_>, Error> {
         let section = image.file.section_by_name(id.name());
         let data = match section {
@@ -166,12 +174,12 @@ pub fn find(image: &Image<'_>) -> Result<Option<Found>, Error> {
         complete: HashSet::new(),
         repeated: HashMap::new(),
         described: HashSet::new(),
-        work: Cell::new(WORK),
+        work: Cell::new(work),
         kept: KEPT,
     };
     search.each_unit(Search::define)?;
     search.each_unit(Search::locate)?;
-    if search.copies.is_empty() {
+    if search.copies.is_empty() && !limited {
         search.explain_nothing()?;
     }
     Ok(Some(search.finish()))
@@ -258,45 +266,7 @@ impl<'image, 'data> Search<'image, 'data> {
         // The unit reads the list of its source files.
         let mut entries = header.entries(&table.content);
         if let Some((_, root)) = entries.next_dfs().map_err(broken)? {
-            if let Some(AttributeValue::DebugLineRef(offset)) =
-                root.attr_value(gimli::DW_AT_stmt_list).map_err(broken)?
-            {
-                let section = self.dwarf.debug_line.reader().slice();
-                let bytes = section.get(offset.0..).unwrap_or(&[]);
-                self.spend(files_length(bytes).saturating_mul(FILES))?;
-            }
-            // The unit also reads its names. Many units can use one long text.
-            for name in [gimli::DW_AT_name, gimli::DW_AT_comp_dir] {
-                let value = root.attr_value(name).map_err(broken)?;
-                let (section, offset) = match value {
-                    Some(AttributeValue::DebugStrRef(offset)) => {
-                        (self.dwarf.debug_str.reader(), offset.0)
-                    }
-                    Some(AttributeValue::DebugLineStrRef(offset)) => {
-                        (self.dwarf.debug_line_str.reader(), offset.0)
-                    }
-                    Some(AttributeValue::DebugStrOffsetsIndex(index)) => {
-                        let format = header.format();
-                        let base = match root.attr_value(gimli::DW_AT_str_offsets_base) {
-                            Ok(Some(AttributeValue::DebugStrOffsetsBase(base))) => base,
-                            _ => gimli::DebugStrOffsetsBase::default_for_encoding_and_file(
-                                header.encoding(),
-                                gimli::DwarfFileType::Main,
-                            ),
-                        };
-                        let offsets = &self.dwarf.debug_str_offsets;
-                        match offsets.get_str_offset(format, base, index) {
-                            Ok(offset) => (self.dwarf.debug_str.reader(), offset.0),
-                            Err(_) => continue,
-                        }
-                    }
-                    _ => continue,
-                };
-                let bytes = section.slice().get(offset..).unwrap_or(&[]);
-                let length = bytes.iter().position(|byte| *byte == 0);
-                // This function reads the name, and then the unit does.
-                self.spend(2 * length.unwrap_or(bytes.len()) as u64)?;
-            }
+            self.spend_root(&header, root)?;
         }
         let unit = Unit::new_with_abbreviations(&self.dwarf, header, table.content.clone())
             .map_err(broken)?;
@@ -309,6 +279,54 @@ impl<'image, 'data> Search<'image, 'data> {
             ));
         }
         Ok(unit)
+    }
+
+    /// Counts the work for the attributes of a unit: the list of its source
+    /// files and its names. Many units can use one long list or text. The file
+    /// can repeat an attribute, and `gimli` uses the last one.
+    fn spend_root(
+        &self,
+        header: &UnitHeader<Slice<'image>>,
+        root: &Entry<'_, 'image>,
+    ) -> Result<(), Error> {
+        let mut base = gimli::DebugStrOffsetsBase::default_for_encoding_and_file(
+            header.encoding(),
+            gimli::DwarfFileType::Main,
+        );
+        let mut attributes = root.attrs();
+        while let Some(attribute) = attributes.next().map_err(broken)? {
+            if let AttributeValue::DebugStrOffsetsBase(value) = attribute.value() {
+                base = value;
+            }
+        }
+        let mut attributes = root.attrs();
+        while let Some(attribute) = attributes.next().map_err(broken)? {
+            let (section, offset) = match attribute.value() {
+                AttributeValue::DebugLineRef(offset) => {
+                    let section = self.dwarf.debug_line.reader().slice();
+                    let bytes = section.get(offset.0..).unwrap_or(&[]);
+                    self.spend(files_length(bytes).saturating_mul(FILES))?;
+                    continue;
+                }
+                AttributeValue::DebugStrRef(offset) => (self.dwarf.debug_str.reader(), offset.0),
+                AttributeValue::DebugLineStrRef(offset) => {
+                    (self.dwarf.debug_line_str.reader(), offset.0)
+                }
+                AttributeValue::DebugStrOffsetsIndex(index) => {
+                    let offsets = &self.dwarf.debug_str_offsets;
+                    match offsets.get_str_offset(header.format(), base, index) {
+                        Ok(offset) => (self.dwarf.debug_str.reader(), offset.0),
+                        Err(_) => continue,
+                    }
+                }
+                _ => continue,
+            };
+            let bytes = section.slice().get(offset..).unwrap_or(&[]);
+            let length = bytes.iter().position(|byte| *byte == 0);
+            // This function reads the text, and then the unit does.
+            self.spend(2 * length.unwrap_or(bytes.len()) as u64)?;
+        }
+        Ok(())
     }
 
     fn spend(&self, work: u64) -> Result<(), Error> {
@@ -365,7 +383,7 @@ impl<'image, 'data> Search<'image, 'data> {
         };
         Err(Error::new(format!(
             "found no async body, but functions without debug information: {count}, for example {}. \
-             Set `debug = true` in the Cargo profile",
+             Set `debug = true` in the Cargo profile, or `not-checked-limit` in `[async]`",
             example.name
         )))
     }
@@ -829,7 +847,7 @@ fn join(parts: &[&[u8]]) -> String {
 fn readable(text: &str) -> String {
     text.chars()
         .map(|character| {
-            if character.is_control() {
+            if is_unsafe(character) {
                 '\u{fffd}'
             } else {
                 character
@@ -987,6 +1005,17 @@ mod tests {
         Ok(search_all(functions, information)?.map(|found| found.bodies))
     }
 
+    /// A section that is not in the memory of the device.
+    fn other(name: &str, data: Vec<u8>) -> Section<'_> {
+        Section {
+            name,
+            kind: 1,
+            flags: 0,
+            address: 0,
+            data,
+        }
+    }
+
     /// Finds the bodies in an image. Each function has a symbol, an address and a size.
     fn search_all(
         functions: &[(&str, u32, u32)],
@@ -1019,13 +1048,6 @@ mod tests {
             .iter()
             .map(|(name, address, size)| (*name, address | 1, *size, FUNCTION, 0))
             .collect();
-        let other = |name, data| Section {
-            name,
-            kind: 1,
-            flags: 0,
-            address: 0,
-            data,
-        };
         let sections = [
             loaded(".text", start, vec![0; 256], true),
             other(".debug_info", unit),
@@ -1033,7 +1055,7 @@ mod tests {
             other(".debug_line", lines),
         ];
         let file = elf(40, &sections, &symbols);
-        find(&Image::parse(&file).unwrap())
+        find(&Image::parse(&file).unwrap(), false)
     }
 
     /// The name, and the address and the size of each copy.
@@ -1175,8 +1197,51 @@ mod tests {
         };
         let sections = [loaded(".text", CODE, vec![0; 4], true), compressed];
         let file = elf(40, &sections, &[("a", CODE | 1, 4, FUNCTION, 0)]);
-        let error = find(&Image::parse(&file).unwrap()).unwrap_err();
+        let error = find(&Image::parse(&file).unwrap(), false).unwrap_err();
         assert!(error.to_string().contains("is compressed"), "{error}");
+    }
+
+    /// The unit reads its names each time, and it uses the last of two names.
+    #[test]
+    fn the_names_of_a_unit_need_work() {
+        let abbreviations = vec![1, 0x11, 0, 3, 8, 3, 0x0e, 0x1b, 0x0e, 0, 0, 0];
+        let unit = [
+            17, 0, 0, 0, 4, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let sections = [
+            loaded(".text", CODE, vec![0; 4], true),
+            other(".debug_info", unit.to_vec()),
+            other(".debug_abbrev", abbreviations),
+            other(".debug_str", [vec![b'a'; 100_000], vec![0]].concat()),
+        ];
+        let file = elf(40, &sections, &[("a", CODE | 1, 4, FUNCTION, 0)]);
+        let image = Image::parse(&file).unwrap();
+        // Each name is read two times, in each of the two passes.
+        assert!(find_with(&image, false, 1_000_000).is_ok());
+        let error = find_with(&image, false, 700_000).unwrap_err();
+        assert!(error.to_string().contains("too much work"), "{error}");
+    }
+
+    #[test]
+    fn the_report_can_list_functions_without_debug_information() {
+        let sections = [
+            loaded(".text", CODE, vec![0; 64], true),
+            other(".debug_info", vec![9, 0, 0, 0, 4, 0, 0, 0, 0, 0, 4, 1, 0]),
+            other(".debug_abbrev", vec![1, 0x11, 0, 0, 0, 0]),
+        ];
+        let symbol = "_RNvCs1cgx60FFpT8_3app4main";
+        let file = elf(40, &sections, &[(symbol, CODE | 1, 40, FUNCTION, 0)]);
+        let image = Image::parse(&file).unwrap();
+        assert!(find(&image, false).is_err());
+        let found = find(&image, true).unwrap().unwrap();
+        assert_eq!(found.not_checked, ["app::main"]);
+    }
+
+    #[test]
+    fn names_have_no_invisible_characters() {
+        let text = "a\u{202e}b\u{200b}c\nd";
+        assert_eq!(readable(text), "a\u{fffd}b\u{fffd}c\u{fffd}d");
+        assert_eq!(demangle(text), "a\u{fffd}b\u{fffd}c\u{fffd}d");
     }
 
     #[test]
